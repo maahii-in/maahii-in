@@ -1,61 +1,109 @@
+              vwalls, hwalls, groups, ghost_home, ghost_gate, dot_cell, nbrs = build_maze()
+              pellets = {p for p,(n,_lv) in cells.items() if n > 0}
+              route, eaten = make_route((0, ROWS-1), pellets, nbrs)
+              total = max(1, len(route)-1)
+              duration = max(35.0, min(85.0, total * PITCH / 110.0))
+              power_times = sorted(eaten[p]/total for p,(n,lv) in cells.items() if lv == 4 and p in eaten)
+              width = LEFT*2 + COLS*PITCH
+              height = TOP + ROWS*PITCH + 24
+              out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+                     f'<title>{html.escape(name)} Pac-Man GitHub contribution maze for {html.escape(user)}</title>',
+                     '<rect width="100%" height="100%" fill="#05080e"/>',
+                     '<defs><filter id="glow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>',
+                     f'<rect x="5" y="25" width="{width-10}" height="{height-35}" rx="10" fill="none" stroke="#4b35ff" stroke-width="4" opacity=".9"/>',
+                     f'<rect x="10" y="30" width="{width-20}" height="{height-45}" rx="7" fill="none" stroke="#3120a8" stroke-width="1.5"/>']
+              # Month labels are read from the actual contribution calendar.
+              prior = None
+              for c in range(COLS):
+                  d = dates.get((c,0)) or dates.get((c,1))
+                  if not d: continue
+                  m = dt.date.fromisoformat(d).strftime('%b')
+                  if m != prior:
+                      out.append(f'<text x="{LEFT+c*PITCH}" y="15" fill="#9ba7bd" font-size="9" font-family="Arial,sans-serif">{m}</text>')
+                  prior = m
+              # Every day uses a square cell; contribution color comes only from GitHub counts.
+              for c in range(COLS):
+                  for r in range(ROWS):
+                      x = LEFT+c*PITCH+(PITCH-CELL)/2; y = TOP+r*PITCH+(PITCH-CELL)/2
+                      out.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{CELL}" height="{CELL}" rx="1.2" fill="{EMPTY}"/>')
+              for p,(count,level) in sorted(cells.items()):
+                  if count <= 0: continue
+                  c,r = p; x = LEFT+c*PITCH+(PITCH-CELL)/2; y = TOP+r*PITCH+(PITCH-CELL)/2
+                  step = eaten.get(p, total-1); key = max(.001, min(.999, step/total))
+                  out.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{CELL}" height="{CELL}" rx="1.2" fill="{GREEN[max(1,min(4,level))]}"><title>{count} contributions on {html.escape(dates.get(p,""))}</title><animate attributeName="opacity" dur="{duration:.2f}s" repeatCount="indefinite" calcMode="discrete" values="1;0" keyTimes="0;{key:.5f}"/></rect>')
+              # Colored block letters, all made from straight square-grid segments.
+              for color,gv,gh in groups:
+                  d = wall_svg(gv,gh)
+                  if d:
+                      out.append(f'<path d="{d}" fill="none" stroke="{color}" stroke-width="5.0" opacity=".25" filter="url(#glow)"/>')
+                      out.append(f'<path d="{d}" fill="none" stroke="{color}" stroke-width="4.0" stroke-linecap="square" stroke-linejoin="miter"/>')
+              # Cyan dot between MAHI and BUDATI is a square, not a circular pellet.
+              if dot_cell:
+                  c,r = dot_cell; x,y = center(dot_cell)
+                  out.append(f'<rect x="{x-5:.1f}" y="{y-5:.1f}" width="10" height="10" fill="#22d9eb"/>')
+              # The D outline is white; its entrance is red and four ghosts start inside.
+              d_origin = ghost_home[0][0]-1
+              dv = {(d_origin,1),(d_origin,2),(d_origin,5),(d_origin+4,1),(d_origin+4,5),(d_origin+5,2),(d_origin+5,3),(d_origin+5,4)}
+              dh = {(d_origin+i,1) for i in range(4)} | {(d_origin+i,6) for i in range(4)} | {(d_origin+4,2),(d_origin+4,5)}
+              dd = wall_svg(dv,dh)
+              out.append(f'<path d="{dd}" fill="none" stroke="#fff" stroke-width="5.2" stroke-linecap="square" stroke-linejoin="miter"/>')
+              gx = LEFT+d_origin*PITCH; gy = TOP+3*PITCH
+              out.append(f'<path d="M{gx},{gy} L{gx},{gy+PITCH}" stroke="#ff273e" stroke-width="5.2" stroke-linecap="square"/>')
+              colors = ['#ff354b','#ff9ddd','#28dfff','#ffb54d']
+              # Pac-Man visits every day that has a real contribution, including cells inside letters.
+              px,py = center(route[0]); pd = path_d(route)
+              out.append(f'<g transform="translate({px:.1f},{py:.1f})"><g><animateMotion dur="{duration:.2f}s" repeatCount="indefinite" rotate="auto" path="{pd}"/><path fill="#ffe500" d="M0,0 L6,-4 A7,7 0 1 0 6,4 Z"><animate attributeName="d" dur=".28s" repeatCount="indefinite" values="M0,0 L6,-4 A7,7 0 1 0 6,4 Z;M0,0 L7,0 A7,7 0 1 0 7,0 Z;M0,0 L6,-4 A7,7 0 1 0 6,4 Z"/></path></g></g>')
+              # Ghosts start in D and patrol the same connected maze route with staggered phases.
+              for i,(spawn,color) in enumerate(zip(ghost_home,colors)):
+                  prefix = shortest(spawn, [route[0]], nbrs)
+                  suffix = shortest(route[0], [spawn], nbrs)
+                  cycle = prefix + route[1:] + suffix[1:]
+                  motion = path_d(cycle, origin=spawn)
+                  sx,sy = center(spawn)
+                  anim = power_animation(power_times,duration)
+                  out.append(f'<g transform="translate({sx:.1f},{sy:.1f})"><g><animateMotion dur="{duration:.2f}s" begin="-{i*duration/4:.2f}s" repeatCount="indefinite" rotate="auto" path="{motion}"/>{ghost_shape(color,anim)}</g></g>')
+              out.append('</svg>')
+              return '\n'.join(out), {'contribution_days':len(pellets),'max_level_power_days':len(power_times),'route_steps':total,'columns':COLS}
 
-name: Deploy BUDATI Pac-Man Contribution Maze
 
-on:
-  schedule:
-    - cron: "3,8,13,18,23,28,33,38,43,48,53,58 * * * *"
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument('--user', default=os.environ.get('GITHUB_REPOSITORY_OWNER',''))
+              ap.add_argument('--name', default='MAHI . BUDATI')
+              ap.add_argument('--output', default='dist/pacman-contribution-graph.svg')
+              ap.add_argument('--sample', action='store_true')
+              a = ap.parse_args()
+              try:
+                  if a.sample:
+                      cells,dates = sample_data()
+                  else:
+                      token = os.environ.get('GITHUB_TOKEN','').strip()
+                      if not token: raise RuntimeError('GITHUB_TOKEN is missing')
+                      if not a.user: raise RuntimeError('GitHub username is missing')
+                      cells,dates = fetch_data(a.user,token)
+                  svg,stats = build_svg(a.user or 'sample',a.name,cells,dates)
+                  out = Path(a.output); out.parent.mkdir(parents=True,exist_ok=True); out.write_text(svg,encoding='utf-8')
+                  print(f'Created {out}: ' + ', '.join(f'{k}={v}' for k,v in stats.items()))
+              except Exception as exc:
+                  print(f'ERROR: {exc}',file=sys.stderr); raise
 
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/pacman.yml"
-      - "scripts/generate_pacman.py"
-      - "tests/**"
-      - "DEPLOYMENT.md"
-      - "README.md"
+          if __name__ == '__main__': main()
+          PYEOF
 
-  workflow_dispatch:
-
-permissions:
-  contents: write
-
-concurrency:
-  group: pacman-contribution-maze
-  cancel-in-progress: true
-
-jobs:
-  generate-and-deploy:
-    name: Generate and publish BUDATI SVG
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Test Pac-Man generator
-        run: python -m unittest discover -s tests -v
-
-      - name: Generate BUDATI Pac-Man maze
+      - name: Generate MAHI . BUDATI from real GitHub contributions
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python scripts/generate_pacman.py \
+          python generate_pacman.py \
             --user "${{ github.repository_owner }}" \
-            --name "BUDATI" \
-            --out "dist/pacman-contribution-graph.svg"
+            --name "MAHI . BUDATI" \
+            --output "dist/pacman-contribution-graph.svg"
 
           cp dist/pacman-contribution-graph.svg \
              dist/pacman-contribution-graph-dark.svg
 
-      - name: Deploy animated SVG
-        uses: peaceiris/actions-gh-pages@v4.1.0
+      - name: Publish SVG files to the output branch
+        uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: output
@@ -63,4 +111,4 @@ jobs:
           force_orphan: true
           user_name: github-actions[bot]
           user_email: 41898282+github-actions[bot]@users.noreply.github.com
-          commit_message: "Deploy latest BUDATI Pac-Man maze"
+          commit_message: "Update Pac-Man contribution maze"
