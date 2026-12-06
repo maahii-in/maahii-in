@@ -1,661 +1,122 @@
----
-name: Generate pacman animation
+              svg.append(
+                  f'<path d="{d}" fill="none" stroke="#ffffff" stroke-width="5.2" '
+                  'stroke-linecap="square" stroke-linejoin="miter"/>'
+              )
+              gx = LEFT + d_origin * PITCH
+              gy = TOP + 3 * PITCH
+              svg.append(
+                  f'<path d="M{gx},{gy} L{gx},{gy+PITCH}" fill="none" '
+                  'stroke="#ff263e" stroke-width="5.2" stroke-linecap="square"/>'
+              )
 
-on:
-  schedule:
-    - cron: "0 */12 * * *"
-  workflow_dispatch:
-  push:
-    branches:
-      - main
+              # Pac-Man path is RELATIVE to the group origin. This fixes the old
+              # double-translation bug that sent Pac-Man off the contribution grid.
+              px, py = center(start)
+              pac_path = svg_path(route, origin=start)
+              svg.append(
+                  f'<g transform="translate({px:.1f},{py:.1f})"><g id="pacman">'
+                  f'<animateMotion dur="{duration:.2f}s" repeatCount="indefinite" '
+                  f'rotate="auto" path="{pac_path}"/>'
+                  '<path fill="#ffe500" d="M0,0 L6.5,-4.4 A7.5,7.5 0 1 0 6.5,4.4 Z">'
+                  '<animate attributeName="d" dur=".28s" repeatCount="indefinite" '
+                  'values="M0,0 L6.5,-4.4 A7.5,7.5 0 1 0 6.5,4.4 Z;'
+                  'M0,0 L7.4,-.3 A7.5,7.5 0 1 0 7.4,.3 Z;'
+                  'M0,0 L6.5,-4.4 A7.5,7.5 0 1 0 6.5,4.4 Z"/>'
+                  '</path></g></g>'
+              )
 
-jobs:
-  generate:
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+              # Route ghosts: home -> inside gate -> outside gate -> full maze loop
+              # -> outside gate -> inside gate -> home. Ghost sprites never rotate:
+              # remove rotate="auto" so their bodies stay upright on horizontal travel.
+              outside_to_start = bfs(gate_out, start, neighbors)
+              start_to_outside = bfs(start, gate_out, neighbors)
+              for index, (name, color, delay) in enumerate(GHOSTS):
+                  inside_to_gate = bfs(home[index], gate_in, neighbors)
+                  gate_to_start = inside_to_gate + [gate_out] + outside_to_start[1:]
+                  return_path = start_to_outside + [gate_in] + bfs(gate_in, home[index], neighbors)[1:]
+                  cycle = gate_to_start + route[1:] + return_path[1:]
+                  motion = svg_path(cycle, origin=home[index])
+                  sx, sy = center(home[index])
+                  animation = ghost_vulnerability(power_times, duration, delay)
+                  # Slight size increase for visibility inside the D house and maze.
+                  svg.append(
+                      f'<g transform="translate({sx:.1f},{sy:.1f})">'
+                      f'<g transform="scale(1.18)">'
+                      f'<animateMotion begin="{delay:.2f}s" dur="{duration:.2f}s" '
+                      f'repeatCount="indefinite" path="{motion}"/>'
+                      f'{ghost_shape(color, animation)}'
+                      f'</g></g>'
+                  )
 
-    steps:
-      - name: generate MAHI BUDATI pacman graph from real contributions
+              svg.append("</svg>")
+              stats = {
+                  "contribution_days": len(pellets),
+                  "power_events": len(power_times),
+                  "route_steps": steps,
+                  "ghosts": len(home),
+                  "grid_columns": COLS,
+              }
+              return "\n".join(svg), stats
+
+
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--user", default=os.environ.get("GITHUB_REPOSITORY_OWNER", ""))
+              ap.add_argument("--output", default="dist/pacman-contribution-graph.svg")
+              ap.add_argument("--sample", action="store_true")
+              args = ap.parse_args()
+
+              try:
+                  if args.sample:
+                      cells, dates = sample_contributions()
+                      user = args.user or "sample"
+                  else:
+                      token = os.environ.get("GITHUB_TOKEN", "").strip()
+                      if not token:
+                          raise RuntimeError("GITHUB_TOKEN is missing")
+                      if not args.user:
+                          raise RuntimeError("Repository owner is missing")
+                      cells, dates = fetch_contributions(args.user, token)
+                      user = args.user
+
+                  svg, stats = build_svg(user, cells, dates)
+                  output = Path(args.output)
+                  output.parent.mkdir(parents=True, exist_ok=True)
+                  output.write_text(svg, encoding="utf-8")
+                  print(f"Created {output}: " + ", ".join(f"{k}={v}" for k, v in stats.items()))
+              except Exception as exc:
+                  print(f"ERROR: {exc}", file=sys.stderr)
+                  raise
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+
+      - name: Validate generator and maze before publishing
+        run: |
+          python -m py_compile generate_pacman.py
+          python generate_pacman.py --sample --user validation --output /tmp/pacman-validation.svg
+          python -c "import xml.etree.ElementTree as ET; ET.parse('/tmp/pacman-validation.svg'); print('SVG XML validation passed')"
+
+      - name: Generate the real MAHI . BUDATI contribution maze
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p dist
-          cat > generate_pacman_name.py <<'PYEOF'
-          #!/usr/bin/env python3
-          """Pac-Man contribution graph. The maze walls spell a name in neon block letters
-          (Google-doodle style), the letter D is the ghost house, and every real GitHub
-          contribution day is a square block that Pac-Man eats. Four ghosts (Blinky, Pinky,
-          Inky, Clyde) leave the D, chase with their own personalities, turn blue on power
-          blocks and can be eaten; bonus fruit shows up now and then. Output: one animated SVG."""
-          import argparse, collections, datetime, json, math, os, random, sys, urllib.request
+          python generate_pacman.py \
+            --user "${{ github.repository_owner }}" \
+            --output dist/pacman-contribution-graph.svg
 
-          ROWS = 7
-          P, C = 18, 13                      # cell pitch / cell size (px)
-          GAP = P - C
-          ML, MT = 12, 30                    # left / top margin
-          WALL_R = 6.5                       # corner radius of neon walls
+          cp dist/pacman-contribution-graph.svg \
+             dist/pacman-contribution-graph-dark.svg
 
-          BG, EMPTY = '#0d1117', '#161b22'
-          LEVELS = ['#161b22', '#0e4429', '#006d32', '#26a641', '#39d353']
-          LEVEL = {'NONE': 0, 'FIRST_QUARTER': 1, 'SECOND_QUARTER': 2, 'THIRD_QUARTER': 3, 'FOURTH_QUARTER': 4}
-          BLUE, RED, YELLOW, GREEN = '#3b6dff', '#ff4136', '#ffd23f', '#2ecc71'
-          LETTER_COLORS = [BLUE, RED, YELLOW, GREEN]
-          GHOSTS = [('Blinky', '#ff2a2a'), ('Pinky', '#ffb8ff'), ('Inky', '#00e5ff'), ('Clyde', '#ffb852')]
-          RELEASE = [6, 22, 40, 60]          # tick at which each ghost leaves the D
-          FRIGHT, FLASH = 34, 9              # power-block duration / flashing tail (ticks)
-          SCATTER, CHASE = 28, 96            # ghost mode cycle (ticks)
-
-          # Block letters, 5 rows tall.  # = neon tube (walkable, holds contribution blocks)
-          # . = open corridor   o = hollow counter (decor)   h = ghost house (the D)
-          GLYPHS = {
-           'A': ["####", "#oo#", "####", "#..#", "#..#"],
-           'B': ["####", "#oo#", "####", "#oo#", "####"],
-           'C': ["####", "#...", "#...", "#...", "####"],
-           'D': ["###.", "#hh#", "#hh#", "#hh#", "###."],
-           'E': ["####", "#...", "###.", "#...", "####"],
-           'F': ["####", "#...", "###.", "#...", "#..."],
-           'G': ["####", "#...", "#.##", "#..#", "####"],
-           'H': ["#..#", "#..#", "####", "#..#", "#..#"],
-           'I': ["###", ".#.", ".#.", ".#.", "###"],
-           'J': ["...#", "...#", "...#", "#..#", "####"],
-           'K': ["#..#", "#.#.", "###.", "#.#.", "#..#"],
-           'L': ["#...", "#...", "#...", "#...", "####"],
-           'M': ["#####", "#.#.#", "#.#.#", "#.#.#", "#.#.#"],
-           'N': ["####", "#..#", "#..#", "#..#", "#..#"],
-           'O': ["####", "#oo#", "#oo#", "#oo#", "####"],
-           'P': ["####", "#oo#", "####", "#...", "#..."],
-           'Q': ["####", "#oo#", "#oo#", "#o##", "####"],
-           'R': ["####", "#oo#", "####", "#.#.", "#..#"],
-           'S': ["####", "#...", "####", "...#", "####"],
-           'T': ["#####", "..#..", "..#..", "..#..", "..#.."],
-           'U': ["#..#", "#..#", "#..#", "#..#", "####"],
-           'V': ["#..#", "#..#", "#..#", "#..#", ".##."],
-           'W': ["#.#.#", "#.#.#", "#.#.#", "#.#.#", "#####"],
-           'X': ["#..#", "#..#", ".##.", "#..#", "#..#"],
-           'Y': ["#...#", "#...#", ".###.", "..#..", "..#.."],
-           'Z': ["####", "...#", "####", "#...", "####"],
-          }
-          DIRS = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-
-
-          # ------------------------------------------------------------------ data
-          def fetch(user, token):
-              q = ('query($l:String!){user(login:$l){contributionsCollection{contributionCalendar{weeks{'
-                   'contributionDays{date contributionCount contributionLevel weekday}}}}}}')
-              req = urllib.request.Request('https://api.github.com/graphql',
-                  data=json.dumps({'query': q, 'variables': {'l': user}}).encode(),
-                  headers={'Authorization': f'bearer {token}', 'Content-Type': 'application/json',
-                           'User-Agent': 'pacman-name-graph'})
-              d = json.load(urllib.request.urlopen(req, timeout=60))
-              weeks = d['data']['user']['contributionsCollection']['contributionCalendar']['weeks']
-              grid, dates = {}, {}
-              for c, w in enumerate(weeks):
-                  for day in w['contributionDays']:
-                      grid[(c, day['weekday'])] = (day['contributionCount'], LEVEL.get(day['contributionLevel'], 0))
-                      dates[(c, day['weekday'])] = day['date']
-              return len(weeks), grid, dates
-
-
-          def sample(cols=53, density=0.45, seed=3):
-              rnd = random.Random(seed); grid, dates = {}, {}
-              start = datetime.date.today() - datetime.timedelta(days=cols * 7)
-              for c in range(cols):
-                  for r in range(7):
-                      if c == cols - 1 and r > 3: continue
-                      n = rnd.choice([1, 1, 2, 3, 5, 8, 12]) if rnd.random() < density else 0
-                      lv = 0 if n == 0 else min(4, 1 + n // 4)
-                      grid[(c, r)] = (n, lv); dates[(c, r)] = str(start + datetime.timedelta(days=c * 7 + r))
-              return cols, grid, dates
-
-
-          # ------------------------------------------------------------------ maze
-          class Maze:
-              def __init__(self, name, cols, house_ch):
-                  self.cols = cols
-                  name = name.upper()
-                  items, x = [], 0
-                  for ch in name:
-                      if ch == ' ': x += 1; continue
-                      if ch not in GLYPHS: sys.exit(f'no glyph for {ch!r}')
-                      items.append((ch, x)); x += len(GLYPHS[ch][0]) + 1
-                  total = x - 1
-                  if total > cols - 2: sys.exit(f'name too wide ({total} > {cols - 2} columns)')
-                  x0 = (cols - total) // 2
-                  self.ink, self.void, self.house, self.color = {}, set(), set(), {}
-                  used_house, ci = False, 0
-                  for k, (ch, lx) in enumerate(items):
-                      is_house = (ch == house_ch.upper() and not used_house and any('h' in r for r in GLYPHS[ch]))
-                      used_house |= is_house
-                      if is_house: self.color[k] = BLUE
-                      else: self.color[k] = LETTER_COLORS[ci % len(LETTER_COLORS)]; ci += 1
-                      for j, row in enumerate(GLYPHS[ch]):
-                          for i, v in enumerate(row):
-                              cell = (x0 + lx + i, 1 + j)
-                              if v == '#': self.ink[cell] = k
-                              elif v == 'o': self.void.add(cell)
-                              elif v == 'h':
-                                  (self.house if is_house else self.void).add(cell)
-                  if not self.house: sys.exit(f'name needs a "{house_ch}" (it is the ghost house)')
-                  self.cells = [(c, r) for c in range(cols) for r in range(ROWS)]
-                  self.walk = [c for c in self.cells if c not in self.void and c not in self.house]
-                  self.walkset = set(self.walk)
-                  self.carved = set()
-                  # ghost-house door: open the top of the D counter
-                  top = min(y for _, y in self.house)
-                  self.door_xs = sorted(x for x, y in self.house if y == top)
-                  self.door_y = top
-                  self.exits = [(x, top - 1) for x in self.door_xs]
-                  for x in self.door_xs: self.carved.add(frozenset(((x, top), (x, top - 1))))
-                  ex = (self.door_xs[-1] + 1, top - 1)
-                  if ex in self.walkset: self.carved.add(frozenset(((self.door_xs[-1], top - 1), ex)))
-                  self.carve()
-                  self.adj_out = {c: self._adj(c, False) for c in self.walk}
-                  self.adj_all = {c: self._adj(c, True) for c in self.walk + sorted(self.house)}
-                  self.analyse()
-
-              def inside(self, c): return 0 <= c[0] < self.cols and 0 <= c[1] < ROWS
-              def closed(self, a, b): return self.ink.get(a) != self.ink.get(b) and frozenset((a, b)) not in self.carved
-              def four(self, c): return [(c[0] + dx, c[1] + dy) for dx, dy in DIRS]
-
-              def _adj(self, a, with_house):
-                  out = []
-                  for b in self.four(a):
-                      if not self.inside(b) or b in self.void or self.closed(a, b): continue
-                      if b in self.house and not with_house: continue
-                      out.append(b)
-                  return out
-
-              def carve(self):
-                  """Sealed letters get exactly one door, cut into a straight wall near the middle of the glyph,
-                  so every outline stays a clean closed neon shape."""
-                  def nbrs(a): return [b for b in self.four(a) if b in self.walkset and not self.closed(a, b)]
-                  def score(a, b):
-                      dx = b[0] - a[0]
-                      t = (0, 1) if dx else (1, 0)
-                      straight = 0
-                      for sg in (1, -1):
-                          a2, b2 = (a[0] + sg * t[0], a[1] + sg * t[1]), (b[0] + sg * t[0], b[1] + sg * t[1])
-                          if self.inside(a2) and self.inside(b2) and self.ink.get(a2) != self.ink.get(b2): straight += 1
-                      ink_cell = a if a in self.ink else b
-                      return (-straight, 0 if dx else 1, abs(ink_cell[1] - (ROWS - 1) / 2), a, b)
-                  while True:
-                      comp, ncomp = {}, 0
-                      for s0 in self.walk:
-                          if s0 in comp: continue
-                          comp[s0] = ncomp; q = [s0]
-                          while q:
-                              u = q.pop()
-                              for v in nbrs(u):
-                                  if v not in comp: comp[v] = ncomp; q.append(v)
-                          ncomp += 1
-                      if ncomp == 1: return
-                      best = None
-                      for a in self.walk:
-                          for b in self.four(a):
-                              if b in self.walkset and a < b and comp[a] != comp[b] and self.closed(a, b):
-                                  key = score(a, b)
-                                  if best is None or key < best: best = key
-                      if best is None: return
-                      self.carved.add(frozenset((best[3], best[4])))
-
-              def analyse(self):
-                  """2-core of the maze graph = the loops ghosts patrol. Everything else (tubes with a single door)
-                  is a 'pocket': Pac-Man may go in to eat, ghosts never follow him in."""
-                  deg = {c: len(self.adj_out[c]) for c in self.walk}
-                  alive, q = set(self.walk), [c for c in self.walk if len(self.adj_out[c]) <= 1]
-                  while q:
-                      c = q.pop()
-                      if c not in alive: continue
-                      alive.discard(c)
-                      for v in self.adj_out[c]:
-                          if v in alive:
-                              deg[v] -= 1
-                              if deg[v] <= 1: q.append(v)
-                  self.core = alive
-                  self.region, self.region_cells, self.region_mouth = {}, [], []
-                  for c in self.walk:
-                      if c in alive or c in self.region: continue
-                      rid = len(self.region_cells); cells, mouth, q = [], set(), [c]
-                      self.region[c] = rid
-                      while q:
-                          u = q.pop(); cells.append(u)
-                          for v in self.adj_out[u]:
-                              if v in alive: mouth.add(v)
-                              elif v not in self.region: self.region[v] = rid; q.append(v)
-                      self.region_cells.append(cells); self.region_mouth.append(sorted(mouth))
-
-              def wall_paths(self):
-                  """Directed unit edges around every letter (ink on the left) -> per-letter polylines."""
-                  per = collections.defaultdict(list)
-                  for (c, r), k in self.ink.items():
-                      for dx, dy in DIRS:
-                          n = (c + dx, r + dy)
-                          if self.ink.get(n) == k or frozenset(((c, r), n)) in self.carved: continue
-                          if (dx, dy) == (0, 1): e = ((c, r + 1), (c + 1, r + 1))
-                          elif (dx, dy) == (1, 0): e = ((c + 1, r + 1), (c + 1, r))
-                          elif (dx, dy) == (0, -1): e = ((c + 1, r), (c, r))
-                          else: e = ((c, r), (c, r + 1))
-                          per[k].append(e)
-                  res = {}
-                  for k, edges in per.items():
-                      out = collections.defaultdict(list); indeg = collections.Counter()
-                      for u, v in edges: out[u].append(v); indeg[v] += 1
-                      used = set(); polys = []
-                      def walk(start):
-                          pts, cur, pd = [start], start, None
-                          while True:
-                              cands = [v for v in out[cur] if (cur, v) not in used]
-                              if not cands: break
-                              if pd and len(cands) > 1:
-                                  left = (pd[1], -pd[0])
-                                  cands.sort(key=lambda v: 0 if (v[0]-cur[0], v[1]-cur[1]) == left else (1 if (v[0]-cur[0], v[1]-cur[1]) == pd else 2))
-                              v = cands[0]; used.add((cur, v)); indeg[v] -= 1
-                              pd = (v[0]-cur[0], v[1]-cur[1]); pts.append(v); cur = v
-                          return pts
-                      def unused_out(u): return sum(1 for v in out[u] if (u, v) not in used)
-                      while True:                                   # open chains (carved doors) start where nothing flows in
-                          starts = [u for u in out if unused_out(u) > indeg[u]]
-                          if not starts: break
-                          polys.append((walk(starts[0]), False))
-                      while True:                                   # remaining closed loops
-                          rest = [u for u in out if unused_out(u)]
-                          if not rest: break
-                          p = walk(rest[0]); polys.append((p, p[0] == p[-1]))
-                      res[k] = polys
-                  return res
-
-
-          def rounded(pts, closed, r=WALL_R):
-              if closed and pts[0] == pts[-1]: pts = pts[:-1]
-              n = len(pts)
-              keep = []
-              for i, p in enumerate(pts):                       # drop collinear points
-                  if not closed and i in (0, n - 1): keep.append(p); continue
-                  a, b = pts[i - 1], pts[(i + 1) % n]
-                  if (p[0]-a[0], p[1]-a[1]) != (b[0]-p[0], b[1]-p[1]): keep.append(p)
-              pts, n = keep, len(keep)
-              def cut(p, q):
-                  L = math.hypot(q[0]-p[0], q[1]-p[1]); d = min(r, L / 2); k = d / L
-                  return (p[0] + (q[0]-p[0]) * k, p[1] + (q[1]-p[1]) * k)
-              f = lambda p: f'{p[0]:.1f},{p[1]:.1f}'
-              if closed:
-                  ins = [cut(pts[i], pts[i - 1]) for i in range(n)]
-                  outs = [cut(pts[i], pts[(i + 1) % n]) for i in range(n)]
-                  d = 'M' + f(outs[0])
-                  for i in list(range(1, n)) + [0]: d += f' L{f(ins[i])} Q{f(pts[i])} {f(outs[i])}'
-                  return d + 'Z'
-              d = 'M' + f(pts[0])
-              for i in range(1, n - 1): d += f' L{f(cut(pts[i], pts[i-1]))} Q{f(pts[i])} {f(cut(pts[i], pts[i+1]))}'
-              return d + ' L' + f(pts[-1])
-
-
-          # ------------------------------------------------------------------ game simulation
-          def bfs_path(src, goals, blocked, adj):
-              prev = {src: None}; dq = collections.deque([src])
-              while dq:
-                  u = dq.popleft()
-                  if u != src and u in goals:
-                      p = []
-                      while u != src: p.append(u); u = prev[u]
-                      return p[::-1]
-                  for v in adj[u]:
-                      if v not in prev and v not in blocked: prev[v] = u; dq.append(v)
-              return None
-
-
-          def bfs_dist(src, adj):
-              d = {src: 0}; dq = collections.deque([src])
-              while dq:
-                  u = dq.popleft()
-                  for v in adj[u]:
-                      if v not in d: d[v] = d[u] + 1; dq.append(v)
-              return d
-
-
-          def simulate(m, pellets, power, start, seed=11, max_ticks=5000):
-              rng = random.Random(seed)
-              cols = m.cols
-              A, AA, house = m.adj_out, m.adj_all, m.house
-              D = {c: bfs_dist(c, A) for c in m.walk}
-              corners = [(cols - 1, 0), (0, 0), (cols - 1, ROWS - 1), (0, ROWS - 1)]
-              hc = sorted(house, key=lambda c: (c[1], c[0]))
-              hstart = [hc[(len(hc) - 4 + i) % len(hc)] if len(hc) >= 4 else hc[i % len(hc)] for i in range(4)]
-              exits = set(m.exits)
-
-              left, seen = set(pellets), {}
-              pm, pm_prev = start, None
-              pm_path = [pm]
-              gh = [dict(i=i, pos=hstart[i], prev=None, state='wait', rel=RELEASE[i], path=[hstart[i]],
-                         log=[(0, 'n')], col='n', t0=None) for i in range(4)]
-              state = dict(fr_end=-1, combo=0, last_eat=0)
-              pops = []
-
-              def eat(cell, t):
-                  if cell in left:
-                      left.discard(cell); seen[cell] = t; state['last_eat'] = t
-                      if cell in power:
-                          state['fr_end'] = t + FRIGHT; state['combo'] = 0
-                          for g in gh:
-                              if g['state'] == 'normal': g['state'] = 'fright'; g['prev'] = None
-
-              def snap(x, y):
-                  x = max(0, min(cols - 1, x)); y = max(0, min(ROWS - 1, y))
-                  if (x, y) in m.walkset: return (x, y)
-                  return min(m.walk, key=lambda c: (c[0]-x)**2 + (c[1]-y)**2)
-
-              t = 0
-              eat(pm, 0)
-              while left and t < max_ticks:
-                  fr_on = t < state['fr_end']
-                  for g in gh:
-                      if g['state'] == 'fright' and not fr_on: g['state'] = 'normal'
-                      if g['state'] == 'wait' and t >= g['rel']:
-                          g['state'] = 'leave'; g['t0'] = t
-                  if t - state['last_eat'] > 160:                       # watchdog: ghosts go home for a breather
-                      for g in gh:
-                          if g['state'] in ('normal', 'fright'): g['state'] = 'eyes'
-                      state['last_eat'] = t
-                  gm = 'scatter' if t % (SCATTER + CHASE) < SCATTER else 'chase'
-                  live = [g for g in gh if g['state'] in ('normal', 'leave') and g['pos'] not in house]
-                  occupied = {g['pos'] for g in live}
-                  danger = set()
-                  for g in live:
-                      dg = D[g['pos']]
-                      for c, d in dg.items():
-                          if d <= 2: danger.add(c)
-                      for rid, mouths in enumerate(m.region_mouth):          # never walk into a pocket with a ghost at its door
-                          if any(dg.get(mo, 99) <= 2 for mo in mouths): danger.update(m.region_cells[rid])
-                  my_reg = m.region.get(pm)
-                  if my_reg is not None: danger.difference_update(m.region_cells[my_reg])
-                  danger.discard(pm)
-                  frights = {g['pos'] for g in gh if g['state'] == 'fright'}
-                  plan = None
-                  rem = state['fr_end'] - t
-                  if frights and rem > 4:
-                      hunt = {c for c in frights if D[pm].get(c, 99) <= rem - 2}
-                      if hunt:
-                          plan = bfs_path(pm, hunt, danger, A)
-                          if plan and len(plan) > 16: plan = None
-                  if not plan: plan = bfs_path(pm, left, danger, A)
-                  if plan and plan[0] in occupied: plan = None
-                  if plan: nxt = plan[0]
-                  else:
-                      legal = [v for v in A[pm] if v not in occupied] or list(A[pm])
-                      dpos = [g['pos'] for g in live if g['state'] == 'normal']
-                      nxt = max(legal, key=lambda v: (min((D[p][v] for p in dpos), default=99), v != pm_prev, v in left))
-                  # ------------- ghosts
-                  moves = {}
-                  for g in gh:
-                      if g['state'] == 'wait': continue
-                      pos, st = g['pos'], g['state']
-                      forbid = set() if st in ('fright', 'eyes') else ({nxt} | ({pm} if pos == nxt else set()))
-                      if st in ('normal', 'leave'):
-                          for r_ in {m.region.get(pm), m.region.get(nxt)} - {None}:      # keep the door shut behind Pac-Man
-                              forbid.update(m.region_mouth[r_])
-                              if pos in m.region_mouth[r_]: forbid.add(pm)
-                      if st == 'eyes':
-                          p = bfs_path(pos, house, set(), AA)
-                          opts = [p[0]] if p else list(AA[pos])
-                          cho = opts[0]
-                      elif st == 'leave':
-                          p = bfs_path(pos, m.core, set(), AA)
-                          opts = [v for v in AA[pos] if v not in forbid]
-                          cho = p[0] if p and p[0] not in forbid else (opts[0] if opts else pos)
-                      elif st == 'fright':
-                          opts = list(A[pos]); good = [v for v in opts if v != g['prev']] or opts
-                          cho = max(good, key=lambda v: D[v].get(nxt, 0)) if rng.random() < .35 else rng.choice(good)
-                      else:
-                          opts = [v for v in A[pos] if v in m.core] or list(A[pos])
-                          good = [v for v in opts if v not in forbid and v != g['prev']] or [v for v in opts if v not in forbid] or opts
-                          k = g['i']
-                          corner = corners[k]
-                          if gm == 'scatter': tgt = corner
-                          elif k == 0: tgt = nxt
-                          elif k == 1: tgt = (plan[3] if plan and len(plan) > 3 else (plan[-1] if plan else nxt))
-                          elif k == 2:
-                              piv = plan[1] if plan and len(plan) > 1 else nxt
-                              b = gh[0]['pos']; tgt = snap(2 * piv[0] - b[0], 2 * piv[1] - b[1])
-                          else: tgt = nxt if D[pos].get(nxt, 99) > 8 else corner
-                          tgt = tgt if tgt in m.walkset else snap(*tgt)
-                          cho = min(good, key=lambda v: (D[v].get(tgt, 999), (v[0]-tgt[0])**2 + (v[1]-tgt[1])**2, v))
-                      moves[g['i']] = cho
-                  # ------------- apply
-                  old_pm = pm
-                  pm_prev, pm = pm, nxt
-                  pm_path.append(pm)
-                  eat(pm, t + 1)
-                  fr_on = t + 1 < state['fr_end']
-                  for g in gh:
-                      if g['i'] not in moves: continue
-                      new = moves[g['i']]; pos = g['pos']
-                      if g['state'] == 'fright' and (new == pm or (new == old_pm and pos == pm)):
-                          state['combo'] += 1
-                          pops.append((t + 1, pm, str(100 * 2 ** state['combo']), '#00e5ff'))
-                          g['state'] = 'eyes'
-                      g['prev'], g['pos'] = pos, new
-                      g['path'].append(new)
-                      if g['state'] == 'eyes' and new in house: g['state'] = 'leave'
-                      elif g['state'] == 'leave' and new in m.core: g['state'] = 'fright' if fr_on else 'normal'
-                  for g in gh:
-                      if g['state'] == 'fright':
-                          r = state['fr_end'] - (t + 1)
-                          col = 'w' if r <= FLASH and (r // 2) % 2 == 0 else 'f'
-                      else: col = 'e' if g['state'] == 'eyes' else 'n'
-                      if col != g['col']: g['log'].append((t + 1, col)); g['col'] = col
-                  t += 1
-              tE = t
-              # ------------- finale: ghosts stream home, Pac-Man returns to start -> clean loop
-              back = bfs_path(pm, {start}, set(), A) if pm != start else []
-              dist = {}
-              for g in gh:
-                  if g['state'] != 'wait': dist[g['i']] = bfs_dist(g['pos'], AA)
-              M = len(back)
-              for i, d in dist.items(): M = max(M, min(d[c] for c in house if c in d))
-              def ok(M):
-                  if (M - len(back)) % 2: return False
-                  return all(any(c in d and d[c] <= M and (M - d[c]) % 2 == 0 for c in house) for d in dist.values())
-              while not ok(M): M += 1
-              pm_path += back
-              nb = A[start][0]
-              while len(pm_path) - 1 < tE + M: pm_path += [nb, start]
-              N = tE + M
-              for g in gh:
-                  if g['state'] == 'wait': g['path'] = [g['pos']]; continue
-                  d = dist[g['i']]
-                  c = min((c for c in house if c in d and d[c] <= M and (M - d[c]) % 2 == 0), key=lambda c: (d[c], c))
-                  route = bfs_path(g['pos'], {c}, set(), AA) if g['pos'] != c else []
-                  g['path'] += route
-                  hn = next(v for v in AA[c] if v in house)
-                  while len(g['path']) - 1 < N - g['t0']: g['path'] += [hn, c]
-                  if g['col'] != 'e': g['log'].append((tE, 'e'))
-              # ------------- bonus fruit: appears a little before Pac-Man walks over an empty cell
-              fruits = []
-              for frac in (0.28, 0.66):
-                  for tt in range(int(N * frac), N - 40):
-                      c = pm_path[tt]
-                      if (c not in pellets or seen.get(c, 1e9) < tt - 3) and not any(abs(tt - f[1]) < 60 for f in fruits):
-                          fruits.append((c, tt)); break
-              return dict(N=N, tE=tE, pm=pm_path, ghosts=gh, seen=seen, pops=pops, fruits=fruits,
-                          complete=not left)
-
-
-          # ------------------------------------------------------------------ drawing
-          def blend(a, b, k):
-              pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]; pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
-              return '#%02x%02x%02x' % tuple(round(x * (1 - k) + y * k) for x, y in zip(pa, pb))
-
-
-          def motion(cells, cx, cy, hold=0, N=1, extra=''):
-              pts = [(cx(c), cy(r)) for c, r in cells]
-              simp = [pts[0]]
-              for i in range(1, len(pts) - 1):
-                  a, b, c3 = pts[i - 1], pts[i], pts[i + 1]
-                  if (round(b[0]-a[0], 3), round(b[1]-a[1], 3)) != (round(c3[0]-b[0], 3), round(c3[1]-b[1], 3)): simp.append(b)
-              if len(pts) > 1: simp.append(pts[-1])
-              else: simp.append((pts[0][0] + .01, pts[0][1]))
-              d = 'M' + ' L'.join(f'{a:.1f},{b:.1f}' for a, b in simp)
-              kp = f' calcMode="linear" keyPoints="0;0;1" keyTimes="0;{hold / N:.4f};1"' if hold else ''
-              return d, kp
-
-
-          def build(name, cols, grid, dates, out, house_ch='D'):
-              m = Maze(name, cols, house_ch)
-              pellets = {k for k, (n, lv) in grid.items() if n > 0 and k in m.walkset}
-              start = (cols // 2, ROWS - 1)
-              power = set()
-              for corner in [(0, 0), (cols - 1, 0), (0, ROWS - 1), (cols - 1, ROWS - 1)]:
-                  cand = [c for c in pellets if c not in power and c != start]
-                  if len(pellets) > 12 and cand: power.add(min(cand, key=lambda c: (abs(c[0]-corner[0]) + abs(c[1]-corner[1]), c)))
-              # an empty year still gets a lively patrol: invisible waypoints give Pac-Man and the ghosts something to do
-              targets = pellets or {(c, r) for c in range(2, cols - 2, 9) for r in (0, ROWS - 1) if (c, r) in m.walkset}
-              sim = simulate(m, targets, power, start)
-              N = sim['N']; T = max(40.0, min(80.0, N * 0.11)); tick = T / N
-              X = lambda x: ML + x * P - GAP / 2
-              Y = lambda y: MT + y * P - GAP / 2
-              cx = lambda c: ML + c * P + C / 2
-              cy = lambda r: MT + r * P + C / 2
-              W = cols * P - GAP + 2 * ML
-              frame_b = Y(ROWS)
-              Ht = int(frame_b + 38)
-              kt = lambda t: f'{min(max(t / N, 0.002), 0.999):.4f}'
-
-              # ---- cells
-              cells = ''
-              for c, r in m.cells:
-                  if (c, r) in m.void or (c, r) in m.house: continue
-                  fill = EMPTY
-                  if (c, r) in m.ink: fill = blend(EMPTY, m.color[m.ink[(c, r)]], .16)
-                  cells += f'<rect x="{ML+c*P}" y="{MT+r*P}" width="{C}" height="{C}" rx="2.5" fill="{fill}"/>'
-              # ---- contribution blocks
-              def eat(cell):
-                  t = sim['seen'].get(cell)
-                  if t is None: return ''
-                  return (f'<animate attributeName="opacity" dur="{T:.2f}s" repeatCount="indefinite" calcMode="discrete" '
-                          f'values="1;0" keyTimes="0;{kt(t)}"/>')
-              pel = ''
-              for k in sorted(pellets):
-                  c, r = k; n, lv = grid[k]
-                  if k in power:
-                      pel += (f'<g transform="translate({cx(c):.1f},{cy(r):.1f})">{eat(k)}'
-                              f'<rect x="-9.5" y="-9.5" width="19" height="19" rx="4" fill="#39d353" opacity=".22"/>'
-                              f'<g><animateTransform attributeName="transform" type="scale" values="1;1.28;1" dur="0.7s" repeatCount="indefinite"/>'
-                              f'<rect x="-6.5" y="-6.5" width="13" height="13" rx="2.5" fill="#9bffb4" stroke="#fff" stroke-width="1.3">'
-                              f'<title>{n} contributions on {dates.get(k, "")} (power block)</title></rect></g></g>')
-                  else:
-                      pel += (f'<rect x="{ML+c*P}" y="{MT+r*P}" width="{C}" height="{C}" rx="2.5" fill="{LEVELS[max(lv, 1)]}">'
-                              f'<title>{n} contributions on {dates.get(k, "")}</title>{eat(k)}</rect>')
-              # ---- neon walls
-              walls, glow = '', ''
-              ptsXY = lambda poly: [(X(x), Y(y)) for x, y in poly]
-              letter_paths = {}
-              for k, polys in m.wall_paths().items():
-                  ds = []
-                  for poly, closed in polys:
-                      ds.append(rounded(ptsXY(poly), closed))
-                  letter_paths[k] = ' '.join(ds)
-              fx0, fy0, fx1, fy1, fr = X(0), Y(0), X(cols), Y(ROWS), 9
-              frame = (f'M{fx0+fr:.1f},{fy0:.1f} H{fx1-fr:.1f} Q{fx1:.1f},{fy0:.1f} {fx1:.1f},{fy0+fr:.1f} V{fy1-fr:.1f} '
-                       f'Q{fx1:.1f},{fy1:.1f} {fx1-fr:.1f},{fy1:.1f} H{fx0+fr:.1f} Q{fx0:.1f},{fy1:.1f} {fx0:.1f},{fy1-fr:.1f} '
-                       f'V{fy0+fr:.1f} Q{fx0:.1f},{fy0:.1f} {fx0+fr:.1f},{fy0:.1f}Z')
-              def neon(d, col):
-                  return (f'<path d="{d}" fill="none" stroke="{col}" stroke-width="10" opacity=".16" stroke-linejoin="round" stroke-linecap="round"/>'
-                          f'<path d="{d}" fill="none" stroke="{col}" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>'
-                          f'<path d="{d}" fill="none" stroke="{BG}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>')
-              walls += neon(frame, BLUE)
-              for k, d in letter_paths.items(): walls += neon(d, m.color[k])
-              # ghost-house door
-              dx0 = X(m.door_xs[0]) + 4; dx1 = X(m.door_xs[-1] + 1) - 4; dy = Y(m.door_y)
-              door = (f'<path d="M{dx0:.1f},{dy:.1f} H{dx1:.1f}" stroke="#ff9ad5" stroke-width="7" opacity=".2" stroke-linecap="round"/>'
-                      f'<path d="M{dx0:.1f},{dy:.1f} H{dx1:.1f}" stroke="#ff9ad5" stroke-width="3" stroke-linecap="round"/>')
-              # ---- month labels
-              mt, last, last_c = '', None, -9
-              for c in range(cols):
-                  d = dates.get((c, 0)) or dates.get((c, 1))
-                  if not d: continue
-                  mo = datetime.date.fromisoformat(d).strftime('%b')
-                  if mo != last and c <= cols - 3 and c - last_c >= 3:
-                      last_c = c
-                      mt += f'<text x="{ML+c*P}" y="17" font-size="9" fill="#7d8590" font-family="Segoe UI,Helvetica,Arial,sans-serif">{mo}</text>'
-                  last = mo
-              # ---- bonus fruit + score pops
-              extra = ''
-              pop = lambda t0, t1, x, y, txt, col: (
-                  f'<text x="{x:.1f}" y="{y+3:.1f}" text-anchor="middle" font-size="9" font-weight="700" fill="{col}" opacity="0" '
-                  f'font-family="Courier New,monospace"><animate attributeName="opacity" dur="{T:.2f}s" repeatCount="indefinite" calcMode="discrete" '
-                  f'values="0;1;0;0" keyTimes="0;{kt(t0)};{kt(t1)};1"/>{txt}</text>')
-              for (cell, te) in sim['fruits']:
-                  extra += (f'<g transform="translate({cx(cell[0]):.1f},{cy(cell[1]):.1f})" opacity="0"><animate attributeName="opacity" dur="{T:.2f}s" '
-                            f'repeatCount="indefinite" calcMode="discrete" values="0;1;0;0" keyTimes="0;{kt(te-26)};{kt(te)};1"/>'
-                            f'<use href="#cherry"/></g>')
-                  extra += pop(te, te + 12, cx(cell[0]), cy(cell[1]), '100', '#ff9ad5')
-              for (te, cell, txt, col) in sim['pops']:
-                  extra += pop(te, te + 12, cx(cell[0]), cy(cell[1]), txt, col)
-              # ---- Pac-Man
-              pd, _ = motion(sim['pm'], cx, cy)
-              pacman = (f'<g><animateMotion dur="{T:.2f}s" repeatCount="indefinite" rotate="auto" path="{pd}"/>'
-                        f'<path fill="#ffe600"><animate attributeName="d" dur="0.3s" repeatCount="indefinite" '
-                        f'values="M0,0 L6.6,-4.6 A8,8 0 1 0 6.6,4.6 Z;M0,0 L8,-0.3 A8,8 0 1 0 8,0.3 Z;M0,0 L6.6,-4.6 A8,8 0 1 0 6.6,4.6 Z"/></path></g>')
-              # ---- ghosts
-              def ghost(g):
-                  col = GHOSTS[g['i']][1]
-                  fills = {'n': col, 'f': '#2323d6', 'w': '#f4f4ff', 'e': col}
-                  log = []
-                  for t, c in g['log']:
-                      if log and log[-1][0] == t: log[-1] = (t, c)
-                      else: log.append((t, c))
-                  kts = ';'.join(['0'] + [kt(t) for t, _ in log[1:]])
-                  v_f = ';'.join(fills[c] for _, c in log); v_o = ';'.join('0' if c == 'e' else '1' for _, c in log)
-                  anim = ''
-                  if len(log) > 1:
-                      anim = (f'<animate attributeName="fill" dur="{T:.2f}s" repeatCount="indefinite" calcMode="discrete" keyTimes="{kts}" values="{v_f}"/>'
-                              f'<animate attributeName="opacity" dur="{T:.2f}s" repeatCount="indefinite" calcMode="discrete" keyTimes="{kts}" values="{v_o}"/>')
-                  hold = g['t0'] if g['t0'] else 0
-                  d, kp = motion(g['path'], cx, cy, hold=hold, N=N) if len(g['path']) > 1 else (f'M{cx(g["path"][0][0]):.1f},{cy(g["path"][0][1]):.1f} L{cx(g["path"][0][0])+.01:.1f},{cy(g["path"][0][1]):.1f}', '')
-                  return (f'<g><animateMotion dur="{T:.2f}s" repeatCount="indefinite" path="{d}"{kp}/>'
-                          f'<g><animateTransform attributeName="transform" type="translate" values="0,0;0,-1.2;0,0" dur="0.5s" repeatCount="indefinite"/>'
-                          f'<path d="M-7,7.5 L-7,-1 A7,7 0 0 1 7,-1 L7,7.5 L4.7,5.3 L2.3,7.5 L0,5.3 L-2.3,7.5 L-4.7,5.3 Z" fill="{col}">{anim}</path>'
-                          '<circle cx="-2.6" cy="-1.6" r="2.4" fill="#fff"/><circle cx="2.6" cy="-1.6" r="2.4" fill="#fff"/>'
-                          '<circle cx="-1.8" cy="-1.2" r="1.2" fill="#1a3cff"/><circle cx="3.4" cy="-1.2" r="1.2" fill="#1a3cff"/></g></g>')
-              ghosts = ''.join(ghost(g) for g in sim['ghosts'])
-              # ---- HUD
-              total = sum(n for n, _ in grid.values())
-              hud_y = frame_b + 22
-              lives = ''.join(f'<path transform="translate({ML+8+i*17},{hud_y})" fill="#ffe600" d="M0,0 L4.4,-3 A5.5,5.5 0 1 0 4.4,3 Z"/>' for i in range(3))
-              hud = (lives + f'<text x="{W/2:.0f}" y="{hud_y+3}" text-anchor="middle" font-size="10" fill="#7d8590" '
-                     f'font-family="Segoe UI,Helvetica,Arial,sans-serif">{total:,} contributions in the last year</text>'
-                     f'<use href="#cherry" transform="translate({W-ML-10},{hud_y-1}) scale(.8)"/>')
-              cherry = ('<g id="cherry"><path d="M-3.4,1 L-1.2,-5.2 L3.2,-6.8 M3.8,2.4 L3.4,-3.6 L3.2,-6.8" fill="none" stroke="#2ecc71" stroke-width="1.5"/>'
-                        '<rect x="1.8" y="-9" width="5" height="2.3" fill="#2ecc71"/>'
-                        '<rect x="-7" y="0.5" width="6.4" height="6.4" rx="1.4" fill="#ff2d3d"/><rect x="0.6" y="2.2" width="6.4" height="6.4" rx="1.4" fill="#ff2d3d"/>'
-                        '<rect x="-5.8" y="1.6" width="1.7" height="1.7" fill="#fff" opacity=".85"/><rect x="1.8" y="3.3" width="1.7" height="1.7" fill="#fff" opacity=".85"/></g>')
-              svg = (f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 {W} {Ht}" width="{W}" height="{Ht}" role="img" aria-label="{name} Pac-Man contribution graph">'
-                     f'<title>{name} - Pac-Man contribution graph</title><defs>{cherry}</defs>'
-                     f'<rect width="{W}" height="{Ht}" fill="{BG}"/>{mt}{cells}{pel}{walls}{door}{hud}{extra}{pacman}{ghosts}</svg>')
-              os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
-              open(out, 'w').write(svg)
-              print(f'{out}: {len(pellets)} contribution blocks, {len(power)} power blocks, loop {T:.0f}s ({N} ticks), '
-                    f'{"all eaten" if sim["complete"] else "INCOMPLETE"}, {len(svg)//1024} KB')
-              return m, sim
-
-
-          if __name__ == '__main__':
-              ap = argparse.ArgumentParser()
-              ap.add_argument('--user', default='maahii-in'); ap.add_argument('--name', default='MAHI BUDATI')
-              ap.add_argument('--out', default='assets/pacman-name-graph.svg'); ap.add_argument('--sample', action='store_true')
-              ap.add_argument('--house', default='D', help='letter that becomes the ghost house')
-              a = ap.parse_args()
-              cols, grid, dates = sample() if a.sample else fetch(a.user, os.environ['GITHUB_TOKEN'])
-              build(a.name, cols, grid, dates, a.out, a.house)
-          PYEOF
-          python3 generate_pacman_name.py --user "${{ github.repository_owner }}" --name "MAHI BUDATI" --out dist/pacman-contribution-graph.svg
-          cp dist/pacman-contribution-graph.svg dist/pacman-contribution-graph-dark.svg
-
-      - name: push pacman-contribution-graph.svg to the output branch
-        uses: crazy-max/ghaction-github-pages@v3.1.0
+      - name: Publish SVG files to the output branch
+        uses: peaceiris/actions-gh-pages@v4
         with:
-          target_branch: output
-          build_dir: dist
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: output
+          publish_dir: ./dist
+          force_orphan: true
+          user_name: github-actions[bot]
+          user_email: 41898282+github-actions[bot]@users.noreply.github.com
+          commit_message: "Update MAHI . BUDATI Pac-Man contribution maze"
