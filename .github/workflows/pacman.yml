@@ -1,1042 +1,661 @@
-
-name: MAHI . BUDATI Pac-Man Contribution Maze
+---
+name: Generate pacman animation
 
 on:
   schedule:
-    # Refresh twice a day (UTC).
     - cron: "0 */12 * * *"
   workflow_dispatch:
   push:
     branches:
       - main
-    paths:
-      - ".github/workflows/pacman.yml"
-
-permissions:
-  contents: write
-
-concurrency:
-  group: pacman-contribution-maze
-  cancel-in-progress: true
 
 jobs:
   generate:
-    name: Generate and publish Pac-Man contribution maze
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Create the Pac-Man SVG generator
-        shell: bash
-        run: |
-          cat > generate_pacman.py <<'PYEOF'
-          #!/usr/bin/env python3
-          """Generate MAHI . BUDATI Pac-Man contribution maze as an animated SVG."""
-          from __future__ import annotations
-          import argparse, collections, datetime as dt, html, json, os, re, sys, urllib.error, urllib.request
-          from pathlib import Path
-
-          ROWS = 7
-          COLS = 53
-          PITCH = 18
-          CELL = 12
-          LEFT = 27
-          TOP = 48
-          BG = '#070b12'
-          EMPTY = '#101820'
-          GREEN = {
-              0: EMPTY,
-              1: '#0e4429',
-              2: '#006d32',
-              3: '#26a641',
-              4: '#39d353'
-          }
-          LEVEL = {
-              'NONE': 0,
-              'FIRST_QUARTILE': 1,
-              'SECOND_QUARTILE': 2,
-              'THIRD_QUARTILE': 3,
-              'FOURTH_QUARTILE': 4
-          }
-
-          # Bold, straight, grid-aligned block lettering.
-          # Each letter has a passage for Pac-Man.
-          # D is the dedicated four-ghost home.
-          GLYPHS = {
-              'M': (4, 'M0,5 L0,0 L1,0 L1,1 L2,1 L2,2 L3,2 L3,1 L3,0 L4,0 L4,5'),
-              'A': (4, 'M0,5 L0,1 L1,1 L1,0 L3,0 L3,1 L4,1 L4,5 M0,2 L1,2 M3,2 L4,2'),
-              'H': (4, 'M0,0 L0,5 M4,0 L4,5 M0,2 L1,2 M3,2 L4,2'),
-              'I': (2, 'M0,0 L2,0 M1,0 L1,5 M0,5 L2,5'),
-              'B': (4, 'M0,0 L0,5 L3,5 L3,4 L4,4 L4,3 L3,3 L3,2 L4,2 L4,1 L3,1 L3,0 L0,0 M0,2 L3,2'),
-              'U': (4, 'M0,0 L0,5 L4,5 L4,0'),
-              'D': (6, 'M0,0 L4,0 L4,1 L5,1 L5,4 L4,4 L4,5 L0,5'),
-              'T': (4, 'M0,0 L1,0 M3,0 L4,0 M2,0 L2,5'),
-          }
-
-          TOKEN_COLORS = [
-              '#665cff', '#ff3157', '#ffd52a', '#19e0bd',
-              '#22d9eb', '#ed43c7', '#258de8', '#f4f7ff',
-              '#32df79', '#18d8d0', '#ffd447'
-          ]
-
-          def fetch_data(user: str, token: str):
-              query = '''query($login:String!){user(login:$login){contributionsCollection{contributionCalendar{weeks{contributionDays{date contributionCount contributionLevel weekday}}}}}}'''
-              payload = json.dumps({
-                  'query': query,
-                  'variables': {'login': user}
-              }).encode()
-
-              req = urllib.request.Request(
-                  'https://api.github.com/graphql',
-                  data=payload,
-                  method='POST',
-                  headers={
-                      'Authorization': f'Bearer {token}',
-                      'Content-Type': 'application/json',
-                      'User-Agent': 'pacman-contribution-maze'
-                  }
-              )
-
-              try:
-                  with urllib.request.urlopen(req, timeout=30) as response:
-                      result = json.load(response)
-              except urllib.error.HTTPError as exc:
-                  detail = exc.read().decode('utf-8', 'replace')[:500]
-                  raise RuntimeError(
-                      f'GitHub GraphQL HTTP {exc.code}: {detail}'
-                  ) from exc
-              except urllib.error.URLError as exc:
-                  raise RuntimeError(
-                      f'Cannot connect to GitHub GraphQL: {exc}'
-                  ) from exc
-
-              if result.get('errors'):
-                  raise RuntimeError(
-                      '; '.join(
-                          e.get('message', 'GraphQL error')
-                          for e in result['errors']
-                      )
-                  )
-
-              profile = (result.get('data') or {}).get('user')
-              if not profile:
-                  raise RuntimeError(
-                      f'GitHub user {user!r} was not found'
-                  )
-
-              weeks = profile[
-                  'contributionsCollection'
-              ]['contributionCalendar']['weeks']
-
-              cells, dates = {}, {}
-              offset = max(0, COLS - len(weeks))
-
-              for c, week in enumerate(weeks[-COLS:]):
-                  col = offset + c
-                  for day in week['contributionDays']:
-                      row = int(day['weekday'])
-                      count = int(day['contributionCount'])
-
-                      cells[(col, row)] = (
-                          count,
-                          LEVEL.get(day['contributionLevel'], 0)
-                      )
-                      dates[(col, row)] = day['date']
-
-              return cells, dates
-
-
-          def sample_data():
-              import random
-              rng = random.Random(8)
-              cells, dates = {}, {}
-
-              start = dt.date.today() - dt.timedelta(
-                  days=COLS * 7 - 1
-              )
-
-              for c in range(COLS):
-                  for r in range(ROWS):
-                      n = rng.choice([
-                          0, 0, 0, 1, 2, 3, 5, 8, 12, 18
-                      ])
-                      cells[(c, r)] = (
-                          n,
-                          0 if n == 0 else min(4, 1 + n // 5)
-                      )
-                      dates[(c, r)] = (
-                          start + dt.timedelta(
-                              days=c * 7 + r
-                          )
-                      ).isoformat()
-
-              return cells, dates
-
-
-          def parse_path(spec: str):
-              for segment in spec.split('M')[1:]:
-                  pts = [
-                      (int(x), int(y))
-                      for x, y in re.findall(
-                          r'(-?\d+),(-?\d+)', segment
-                      )
-                  ]
-                  if pts:
-                      yield pts
-
-
-          def add_path(spec: str, ox: int, vwalls: set, hwalls: set):
-              for points in parse_path(spec):
-                  for (x1, y1), (x2, y2) in zip(
-                      points, points[1:]
-                  ):
-                      x1 += ox
-                      x2 += ox
-                      y1 += 1
-                      y2 += 1
-
-                      if x1 == x2:
-                          for y in range(
-                              min(y1, y2), max(y1, y2)
-                          ):
-                              vwalls.add((x1, y))
-
-                      elif y1 == y2:
-                          for x in range(
-                              min(x1, x2), max(x1, x2)
-                          ):
-                              hwalls.add((x, y1))
-
-                      else:
-                          raise ValueError(
-                              'Glyph contains a diagonal segment'
-                          )
-
-
-          def build_maze():
-              # Exact name sequence: MAHI . BUDATI.
-              tokens = [
-                  'M', 'A', 'H', 'I', '.',
-                  'B', 'U', 'D', 'A', 'T', 'I'
-              ]
-
-              widths = [
-                  GLYPHS[t][0] if t != '.' else 1
-                  for t in tokens
-              ]
-
-              total = sum(widths) + (len(tokens) - 1)
-              x = (COLS - total) // 2
-
-              vwalls, hwalls, groups = set(), set(), []
-              d_origin = None
-              dot_cell = None
-              reserved_v, reserved_h = set(), set()
-              doors_v, doors_h = set(), set()
-
-              for idx, token in enumerate(tokens):
-
-                  if token == '.':
-                      dot_cell = (x, 5)
-                      x += 1
-
-                  else:
-                      width, spec = GLYPHS[token]
-                      lv, lh = set(), set()
-
-                      if token == 'D' and d_origin is None:
-                          d_origin = x
-
-                          # White stepped D ghost chamber.
-                          # Left side is open at the red entrance.
-                          add_path(
-                              'M0,0 L4,0 L4,1 L5,1 L5,4 L4,4 L4,5 L0,5',
-                              x, lv, lh
-                          )
-
-                          lv.update({
-                              (x, 1),
-                              (x, 2),
-                              (x, 5)
-                          })
-
-                          reserved_v = set(lv)
-                          reserved_h = set(lh)
-
-                      else:
-                          add_path(spec, x, lv, lh)
-
-                          # Dedicated openings in the block letters.
-                          if token == 'M':
-                              doors_h.add((x + 1, 2))
-
-                          elif token in ('A', 'H'):
-                              doors_v.add((x, 4))
-
-                          elif token == 'I':
-                              doors_h.add((x, 1))
-
-                          elif token == 'B':
-                              doors_v.add((x + 4, 3))
-
-                          elif token == 'T':
-                              doors_h.add((x + 1, 1))
-
-                      vwalls.update(lv)
-                      hwalls.update(lh)
-
-                      if token != 'D':
-                          groups.append((
-                              TOKEN_COLORS[idx],
-                              set(lv),
-                              set(lh)
-                          ))
-
-                      x += width
-
-                  if idx != len(tokens) - 1:
-                      x += 1
-
-              vwalls.difference_update(doors_v)
-              hwalls.difference_update(doors_h)
-
-              if d_origin is None:
-                  raise RuntimeError(
-                      'The D ghost chamber was not placed'
-                  )
-
-              # Four ghosts start inside D.
-              ghost_home = [
-                  (d_origin + 1, 2),
-                  (d_origin + 3, 2),
-                  (d_origin + 1, 4),
-                  (d_origin + 3, 4)
-              ]
-
-              ghost_gate = (d_origin, 3)
-              start = (0, ROWS - 1)
-
-              def nbrs(cell):
-                  c, r = cell
-
-                  for dc, dr in (
-                      (1, 0), (-1, 0),
-                      (0, 1), (0, -1)
-                  ):
-                      q = (c + dc, r + dr)
-
-                      if (
-                          0 <= q[0] < COLS
-                          and 0 <= q[1] < ROWS
-                      ):
-                          blocked = (
-                              (
-                                  r == q[1]
-                                  and (max(c, q[0]), r) in vwalls
-                              )
-                              or (
-                                  c == q[0]
-                                  and (c, max(r, q[1])) in hwalls
-                              )
-                          )
-
-                          if not blocked:
-                              yield q
-
-              def components():
-                  comp = {}
-
-                  for c in range(COLS):
-                      for r in range(ROWS):
-                          s = (c, r)
-
-                          if s in comp:
-                              continue
-
-                          comp[s] = s
-                          queue = collections.deque([s])
-
-                          while queue:
-                              u = queue.popleft()
-
-                              for q in nbrs(u):
-                                  if q not in comp:
-                                      comp[q] = s
-                                      queue.append(q)
-
-                  return comp
-
-              # Ensure all letter chambers are connected.
-              while True:
-                  comp = components()
-
-                  if len(set(comp.values())) == 1:
-                      break
-
-                  main = comp[start]
-                  choices = []
-
-                  for wall in vwalls - reserved_v:
-                      xx, yy = wall
-                      a, b = (xx - 1, yy), (xx, yy)
-
-                      if (
-                          0 <= a[0] < COLS
-                          and 0 <= b[0] < COLS
-                          and 0 <= yy < ROWS
-                          and comp[a] != comp[b]
-                      ):
-                          score = (
-                              (0 if main in (comp[a], comp[b]) else 5)
-                              + 0.3 * ((xx, yy - 1) in vwalls)
-                              + 0.3 * ((xx, yy + 1) in vwalls)
-                          )
-                          choices.append((score, 'v', wall))
-
-                  for wall in hwalls - reserved_h:
-                      xx, yy = wall
-                      a, b = (xx, yy - 1), (xx, yy)
-
-                      if (
-                          0 <= xx < COLS
-                          and 0 <= a[1] < ROWS
-                          and 0 <= b[1] < ROWS
-                          and comp[a] != comp[b]
-                      ):
-                          score = (
-                              (0 if main in (comp[a], comp[b]) else 5)
-                              + 0.3 * ((xx - 1, yy) in hwalls)
-                              + 0.3 * ((xx + 1, yy) in hwalls)
-                          )
-                          choices.append((score, 'h', wall))
-
-                  if not choices:
-                      raise RuntimeError(
-                          'Cannot connect all maze areas without '
-                          'damaging D ghost house'
-                      )
-
-                  _, kind, wall = min(
-                      choices,
-                      key=lambda q: (q[0], q[2][1], q[2][0])
-                  )
-
-                  (vwalls if kind == 'v' else hwalls).discard(wall)
-
-              for _color, gv, gh in groups:
-                  gv.intersection_update(vwalls)
-                  gh.intersection_update(hwalls)
-
-              return (
-                  vwalls, hwalls, groups,
-                  ghost_home, ghost_gate, dot_cell, nbrs
-              )
-
-
-          def shortest(src, goals, nbrs):
-              goals = set(goals)
-
-              if src in goals:
-                  return [src]
-
-              prev = {src: None}
-              q = collections.deque([src])
-              found = None
-
-              while q and found is None:
-                  u = q.popleft()
-
-                  for z in nbrs(u):
-                      if z in prev:
-                          continue
-
-                      prev[z] = u
-
-                      if z in goals:
-                          found = z
-                          break
-
-                      q.append(z)
-
-              if found is None:
-                  raise RuntimeError(
-                      'A contribution block is unreachable'
-                  )
-
-              path = [found]
-
-              while path[-1] != src:
-                  path.append(prev[path[-1]])
-
-              return path[::-1]
-
-
-          def make_route(start, targets, nbrs):
-              left = set(targets)
-              route = [start]
-              eaten = {}
-
-              if start in left:
-                  left.remove(start)
-                  eaten[start] = 0
-
-              while left:
-                  path = shortest(route[-1], left, nbrs)
-
-                  for p in path[1:]:
-                      route.append(p)
-
-                      if p in left:
-                          left.remove(p)
-                          eaten[p] = len(route) - 1
-
-              route.extend(
-                  shortest(route[-1], {start}, nbrs)[1:]
-              )
-
-              return route, eaten
-
-
-          def center(cell):
-              c, r = cell
-
-              return (
-                  LEFT + c * PITCH + PITCH / 2,
-                  TOP + r * PITCH + PITCH / 2
-              )
-
-
-          def simplify(route):
-              if len(route) < 3:
-                  return route
-
-              out = [route[0]]
-
-              for i in range(1, len(route) - 1):
-                  a, b, c = (
-                      route[i - 1],
-                      route[i],
-                      route[i + 1]
-                  )
-
-                  if (
-                      (b[0] - a[0], b[1] - a[1])
-                      !=
-                      (c[0] - b[0], c[1] - b[1])
-                  ):
-                      out.append(b)
-
-              out.append(route[-1])
-              return out
-
-
-          def path_d(route, origin=None):
-              points = simplify(route)
-
-              if origin is None:
-                  coords = [center(q) for q in points]
-              else:
-                  ox, oy = center(origin)
-                  coords = [
-                      (
-                          center(q)[0] - ox,
-                          center(q)[1] - oy
-                      )
-                      for q in points
-                  ]
-
-              return 'M' + ' L'.join(
-                  f'{x:.1f},{y:.1f}'
-                  for x, y in coords
-              )
-
-
-          def wall_runs(vwalls, hwalls):
-              out = []
-
-              for y in sorted({y for _, y in hwalls}):
-                  xs = sorted(
-                      x for x, yy in hwalls if yy == y
-                  )
-
-                  if xs:
-                      a = b = xs[0]
-
-                      for xx in xs[1:] + [None]:
-                          if xx is not None and xx == b + 1:
-                              b = xx
-                              continue
-
-                          out.append((a, y, b + 1, y))
-
-                          if xx is not None:
-                              a = b = xx
-
-              for x in sorted({x for x, _ in vwalls}):
-                  ys = sorted(
-                      y for xx, y in vwalls if xx == x
-                  )
-
-                  if ys:
-                      a = b = ys[0]
-
-                      for yy in ys[1:] + [None]:
-                          if yy is not None and yy == b + 1:
-                              b = yy
-                              continue
-
-                          out.append((x, a, x, b + 1))
-
-                          if yy is not None:
-                              a = b = yy
-
-              return out
-
-
-          def wall_svg(vwalls, hwalls):
-              pieces = []
-
-              for x1, y1, x2, y2 in wall_runs(
-                  vwalls, hwalls
-              ):
-                  pieces.append(
-                      f'M{LEFT+x1*PITCH},{TOP+y1*PITCH} '
-                      f'L{LEFT+x2*PITCH},{TOP+y2*PITCH}'
-                  )
-
-              return ' '.join(pieces)
-
-
-          def power_animation(times, duration):
-              # Only maximum-level green contribution days
-              # temporarily make ghosts vulnerable.
-              spans = []
-
-              for t in times:
-                  a = max(0.0, min(0.999, t))
-                  b = a + 4.0 / duration
-
-                  if b <= 1:
-                      spans.append((a, b))
-                  else:
-                      spans.extend([(a, 1.0), (0.0, b - 1.0)])
-
-              spans.sort()
-              merged = []
-
-              for a, b in spans:
-                  if merged and a <= merged[-1][1]:
-                      merged[-1] = (
-                          merged[-1][0],
-                          max(b, merged[-1][1])
-                      )
-                  else:
-                      merged.append((a, b))
-
-              if not merged:
-                  return ''
-
-              keys = {0.0: 'BASE', 1.0: 'BASE'}
-
-              for a, b in merged:
-                  keys[a] = 'BLUE'
-
-                  if b < 1:
-                      keys[b] = 'BASE'
-
-              ordered = sorted(keys.items())
-
-              kt = ';'.join(
-                  f'{t:.5f}' for t, _ in ordered
-              )
-
-              vals = ';'.join(
-                  '#263cff' if v == 'BLUE' else 'BASE'
-                  for _, v in ordered
-              )
-
-              return (
-                  f'<animate attributeName="fill" '
-                  f'dur="{duration:.2f}s" '
-                  f'repeatCount="indefinite" '
-                  f'calcMode="discrete" '
-                  f'keyTimes="{kt}" values="{vals}"/>'
-              )
-
-
-          def ghost_shape(color, anim=''):
-              anim = anim.replace('BASE', color)
-
-              return (
-                  f'<path d="M-6,6 L-6,-1 A6,6 0 0 1 6,-1 '
-                  f'L6,6 L3.5,4 L1,6 L-1.5,4 L-4,6 Z" '
-                  f'fill="{color}">{anim}</path>'
-                  '<circle cx="-2" cy="-1" r="2.2" fill="#fff"/>'
-                  '<circle cx="2.5" cy="-1" r="2.2" fill="#fff"/>'
-                  '<circle cx="-1.6" cy="-0.7" r="1" fill="#172bff"/>'
-                  '<circle cx="2.9" cy="-0.7" r="1" fill="#172bff"/>'
-              )
-
-
-          def build_svg(user, name, cells, dates):
-              (
-                  vwalls, hwalls, groups, ghost_home,
-                  ghost_gate, dot_cell, nbrs
-              ) = build_maze()
-
-              pellets = {
-                  p for p, (n, _lv) in cells.items()
-                  if n > 0
-              }
-
-              route, eaten = make_route(
-                  (0, ROWS - 1), pellets, nbrs
-              )
-
-              total = max(1, len(route) - 1)
-
-              duration = max(
-                  35.0,
-                  min(85.0, total * PITCH / 110.0)
-              )
-
-              power_times = sorted(
-                  eaten[p] / total
-                  for p, (n, lv) in cells.items()
-                  if lv == 4 and p in eaten
-              )
-
-              width = LEFT * 2 + COLS * PITCH
-              height = TOP + ROWS * PITCH + 24
-
-              out = [
-                  f'<svg xmlns="http://www.w3.org/2000/svg" '
-                  f'width="{width}" height="{height}" '
-                  f'viewBox="0 0 {width} {height}">',
-
-                  f'<title>{html.escape(name)} Pac-Man '
-                  f'GitHub contribution maze for '
-                  f'{html.escape(user)}</title>',
-
-                  '<rect width="100%" height="100%" fill="#05080e"/>',
-
-                  '<defs><filter id="glow" x="-40%" '
-                  'y="-40%" width="180%" height="180%">'
-                  '<feGaussianBlur stdDeviation="2.5" result="b"/>'
-                  '<feMerge><feMergeNode in="b"/>'
-                  '<feMergeNode in="SourceGraphic"/></feMerge>'
-                  '</filter></defs>',
-
-                  f'<rect x="5" y="25" width="{width-10}" '
-                  f'height="{height-35}" rx="10" fill="none" '
-                  f'stroke="#4b35ff" stroke-width="4" opacity=".9"/>',
-
-                  f'<rect x="10" y="30" width="{width-20}" '
-                  f'height="{height-45}" rx="7" fill="none" '
-                  f'stroke="#3120a8" stroke-width="1.5"/>'
-              ]
-
-              # Real month labels.
-              prior = None
-
-              for c in range(COLS):
-                  d = dates.get((c, 0)) or dates.get((c, 1))
-
-                  if not d:
-                      continue
-
-                  m = dt.date.fromisoformat(d).strftime('%b')
-
-                  if m != prior:
-                      out.append(
-                          f'<text x="{LEFT+c*PITCH}" y="15" '
-                          f'fill="#9ba7bd" font-size="9" '
-                          f'font-family="Arial,sans-serif">{m}</text>'
-                      )
-
-                  prior = m
-
-              # Square empty contribution blocks.
-              for c in range(COLS):
-                  for r in range(ROWS):
-                      x = LEFT + c*PITCH + (PITCH-CELL)/2
-                      y = TOP + r*PITCH + (PITCH-CELL)/2
-
-                      out.append(
-                          f'<rect x="{x:.1f}" y="{y:.1f}" '
-                          f'width="{CELL}" height="{CELL}" '
-                          f'rx="1.2" fill="{EMPTY}"/>'
-                      )
-
-              # Real GitHub contribution levels: natural greens only.
-              for p, (count, level) in sorted(cells.items()):
-                  if count <= 0:
-                      continue
-
-                  c, r = p
-                  x = LEFT + c*PITCH + (PITCH-CELL)/2
-                  y = TOP + r*PITCH + (PITCH-CELL)/2
-
-                  step = eaten.get(p, total - 1)
-                  key = max(.001, min(.999, step / total))
-
-                  out.append(
-                      f'<rect x="{x:.1f}" y="{y:.1f}" '
-                      f'width="{CELL}" height="{CELL}" '
-                      f'rx="1.2" '
-                      f'fill="{GREEN[max(1,min(4,level))]}">'
-                      f'<title>{count} contributions on '
-                      f'{html.escape(dates.get(p,""))}</title>'
-                      f'<animate attributeName="opacity" '
-                      f'dur="{duration:.2f}s" '
-                      f'repeatCount="indefinite" '
-                      f'calcMode="discrete" values="1;0" '
-                      f'keyTimes="0;{key:.5f}"/>'
-                      f'</rect>'
-                  )
-
-              # Bold, straight block letters.
-              for color, gv, gh in groups:
-                  d = wall_svg(gv, gh)
-
-                  if d:
-                      out.append(
-                          f'<path d="{d}" fill="none" '
-                          f'stroke="{color}" stroke-width="5.0" '
-                          f'opacity=".25" filter="url(#glow)"/>'
-                      )
-
-                      out.append(
-                          f'<path d="{d}" fill="none" '
-                          f'stroke="{color}" stroke-width="4.0" '
-                          f'stroke-linecap="square" '
-                          f'stroke-linejoin="miter"/>'
-                      )
-
-              # Square dot between MAHI and BUDATI.
-              if dot_cell:
-                  c, r = dot_cell
-                  x, y = center(dot_cell)
-
-                  out.append(
-                      f'<rect x="{x-5:.1f}" y="{y-5:.1f}" '
-                      f'width="10" height="10" fill="#22d9eb"/>'
-                  )
-
-              # White D-shaped ghost house.
-              # Red left entrance. Four ghosts start inside.
-              d_origin = ghost_home[0][0] - 1
-
-              dv = {
-                  (d_origin, 1),
-                  (d_origin, 2),
-                  (d_origin, 5),
-                  (d_origin+4, 1),
-                  (d_origin+4, 5),
-                  (d_origin+5, 2),
-                  (d_origin+5, 3),
-                  (d_origin+5, 4)
-              }
-
-              dh = (
-                  {(d_origin+i, 1) for i in range(4)}
-                  | {(d_origin+i, 6) for i in range(4)}
-                  | {(d_origin+4, 2), (d_origin+4, 5)}
-              )
-
-              dd = wall_svg(dv, dh)
-
-              out.append(
-                  f'<path d="{dd}" fill="none" '
-                  f'stroke="#fff" stroke-width="5.2" '
-                  f'stroke-linecap="square" '
-                  f'stroke-linejoin="miter"/>'
-              )
-
-              gx = LEFT + d_origin * PITCH
-              gy = TOP + 3 * PITCH
-
-              out.append(
-                  f'<path d="M{gx},{gy} L{gx},{gy+PITCH}" '
-                  f'stroke="#ff273e" stroke-width="5.2" '
-                  f'stroke-linecap="square"/>'
-              )
-
-              colors = [
-                  '#ff354b',
-                  '#ff9ddd',
-                  '#28dfff',
-                  '#ffb54d'
-              ]
-
-              # Pac-Man route follows all real contribution blocks.
-              px, py = center(route[0])
-              pd = path_d(route)
-
-              out.append(
-                  f'<g transform="translate({px:.1f},{py:.1f})">'
-                  f'<g>'
-                  f'<animateMotion dur="{duration:.2f}s" '
-                  f'repeatCount="indefinite" rotate="auto" '
-                  f'path="{pd}"/>'
-                  f'<path fill="#ffe500" '
-                  f'd="M0,0 L6,-4 A7,7 0 1 0 6,4 Z">'
-                  f'<animate attributeName="d" dur=".28s" '
-                  f'repeatCount="indefinite" '
-                  f'values="M0,0 L6,-4 A7,7 0 1 0 6,4 Z;'
-                  f'M0,0 L7,0 A7,7 0 1 0 7,0 Z;'
-                  f'M0,0 L6,-4 A7,7 0 1 0 6,4 Z"/>'
-                  f'</path></g></g>'
-              )
-
-              # Four ghosts start in D and patrol the connected maze.
-              for i, (spawn, color) in enumerate(
-                  zip(ghost_home, colors)
-              ):
-                  prefix = shortest(spawn, [route[0]], nbrs)
-                  suffix = shortest(route[0], [spawn], nbrs)
-
-                  cycle = prefix + route[1:] + suffix[1:]
-                  motion = path_d(cycle, origin=spawn)
-                  sx, sy = center(spawn)
-                  anim = power_animation(power_times, duration)
-
-                  out.append(
-                      f'<g transform="translate({sx:.1f},{sy:.1f})">'
-                      f'<g>'
-                      f'<animateMotion dur="{duration:.2f}s" '
-                      f'begin="-{i*duration/4:.2f}s" '
-                      f'repeatCount="indefinite" rotate="auto" '
-                      f'path="{motion}"/>'
-                      f'{ghost_shape(color, anim)}'
-                      f'</g></g>'
-                  )
-
-              out.append('</svg>')
-
-              return '\n'.join(out), {
-                  'contribution_days': len(pellets),
-                  'max_level_power_days': len(power_times),
-                  'route_steps': total,
-                  'columns': COLS
-              }
-
-
-          def main():
-              ap = argparse.ArgumentParser()
-
-              ap.add_argument(
-                  '--user',
-                  default=os.environ.get(
-                      'GITHUB_REPOSITORY_OWNER', ''
-                  )
-              )
-
-              ap.add_argument(
-                  '--name',
-                  default='MAHI . BUDATI'
-              )
-
-              ap.add_argument(
-                  '--output',
-                  default='dist/pacman-contribution-graph.svg'
-              )
-
-              ap.add_argument(
-                  '--sample',
-                  action='store_true'
-              )
-
-              a = ap.parse_args()
-
-              try:
-                  if a.sample:
-                      cells, dates = sample_data()
-
-                  else:
-                      token = os.environ.get(
-                          'GITHUB_TOKEN', ''
-                      ).strip()
-
-                      if not token:
-                          raise RuntimeError(
-                              'GITHUB_TOKEN is missing'
-                          )
-
-                      if not a.user:
-                          raise RuntimeError(
-                              'GitHub username is missing'
-                          )
-
-                      cells, dates = fetch_data(
-                          a.user, token
-                      )
-
-                  svg, stats = build_svg(
-                      a.user or 'sample',
-                      a.name,
-                      cells,
-                      dates
-                  )
-
-                  out = Path(a.output)
-                  out.parent.mkdir(
-                      parents=True,
-                      exist_ok=True
-                  )
-
-                  out.write_text(
-                      svg,
-                      encoding='utf-8'
-                  )
-
-                  print(
-                      f'Created {out}: '
-                      + ', '.join(
-                          f'{k}={v}'
-                          for k, v in stats.items()
-                      )
-                  )
-
-              except Exception as exc:
-                  print(
-                      f'ERROR: {exc}',
-                      file=sys.stderr
-                  )
-                  raise
-
-
-          if __name__ == '__main__':
-              main()
-          PYEOF
-
-      - name: Generate MAHI . BUDATI from real GitHub contributions
+      - name: generate MAHI BUDATI pacman graph from real contributions
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python generate_pacman.py \
-            --user "${{ github.repository_owner }}" \
-            --name "MAHI . BUDATI" \
-            --output "dist/pacman-contribution-graph.svg"
+          mkdir -p dist
+          cat > generate_pacman_name.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Pac-Man contribution graph. The maze walls spell a name in neon block letters
+          (Google-doodle style), the letter D is the ghost house, and every real GitHub
+          contribution day is a square block that Pac-Man eats. Four ghosts (Blinky, Pinky,
+          Inky, Clyde) leave the D, chase with their own personalities, turn blue on power
+          blocks and can be eaten; bonus fruit shows up now and then. Output: one animated SVG."""
+          import argparse, collections, datetime, json, math, os, random, sys, urllib.request
 
-          cp dist/pacman-contribution-graph.svg \
-             dist/pacman-contribution-graph-dark.svg
+          ROWS = 7
+          P, C = 18, 13                      # cell pitch / cell size (px)
+          GAP = P - C
+          ML, MT = 12, 30                    # left / top margin
+          WALL_R = 6.5                       # corner radius of neon walls
 
-      - name: Publish SVG files to the output branch
-        uses: peaceiris/actions-gh-pages@v4
+          BG, EMPTY = '#0d1117', '#161b22'
+          LEVELS = ['#161b22', '#0e4429', '#006d32', '#26a641', '#39d353']
+          LEVEL = {'NONE': 0, 'FIRST_QUARTER': 1, 'SECOND_QUARTER': 2, 'THIRD_QUARTER': 3, 'FOURTH_QUARTER': 4}
+          BLUE, RED, YELLOW, GREEN = '#3b6dff', '#ff4136', '#ffd23f', '#2ecc71'
+          LETTER_COLORS = [BLUE, RED, YELLOW, GREEN]
+          GHOSTS = [('Blinky', '#ff2a2a'), ('Pinky', '#ffb8ff'), ('Inky', '#00e5ff'), ('Clyde', '#ffb852')]
+          RELEASE = [6, 22, 40, 60]          # tick at which each ghost leaves the D
+          FRIGHT, FLASH = 34, 9              # power-block duration / flashing tail (ticks)
+          SCATTER, CHASE = 28, 96            # ghost mode cycle (ticks)
+
+          # Block letters, 5 rows tall.  # = neon tube (walkable, holds contribution blocks)
+          # . = open corridor   o = hollow counter (decor)   h = ghost house (the D)
+          GLYPHS = {
+           'A': ["####", "#oo#", "####", "#..#", "#..#"],
+           'B': ["####", "#oo#", "####", "#oo#", "####"],
+           'C': ["####", "#...", "#...", "#...", "####"],
+           'D': ["###.", "#hh#", "#hh#", "#hh#", "###."],
+           'E': ["####", "#...", "###.", "#...", "####"],
+           'F': ["####", "#...", "###.", "#...", "#..."],
+           'G': ["####", "#...", "#.##", "#..#", "####"],
+           'H': ["#..#", "#..#", "####", "#..#", "#..#"],
+           'I': ["###", ".#.", ".#.", ".#.", "###"],
+           'J': ["...#", "...#", "...#", "#..#", "####"],
+           'K': ["#..#", "#.#.", "###.", "#.#.", "#..#"],
+           'L': ["#...", "#...", "#...", "#...", "####"],
+           'M': ["#####", "#.#.#", "#.#.#", "#.#.#", "#.#.#"],
+           'N': ["####", "#..#", "#..#", "#..#", "#..#"],
+           'O': ["####", "#oo#", "#oo#", "#oo#", "####"],
+           'P': ["####", "#oo#", "####", "#...", "#..."],
+           'Q': ["####", "#oo#", "#oo#", "#o##", "####"],
+           'R': ["####", "#oo#", "####", "#.#.", "#..#"],
+           'S': ["####", "#...", "####", "...#", "####"],
+           'T': ["#####", "..#..", "..#..", "..#..", "..#.."],
+           'U': ["#..#", "#..#", "#..#", "#..#", "####"],
+           'V': ["#..#", "#..#", "#..#", "#..#", ".##."],
+           'W': ["#.#.#", "#.#.#", "#.#.#", "#.#.#", "#####"],
+           'X': ["#..#", "#..#", ".##.", "#..#", "#..#"],
+           'Y': ["#...#", "#...#", ".###.", "..#..", "..#.."],
+           'Z': ["####", "...#", "####", "#...", "####"],
+          }
+          DIRS = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+
+
+          # ------------------------------------------------------------------ data
+          def fetch(user, token):
+              q = ('query($l:String!){user(login:$l){contributionsCollection{contributionCalendar{weeks{'
+                   'contributionDays{date contributionCount contributionLevel weekday}}}}}}')
+              req = urllib.request.Request('https://api.github.com/graphql',
+                  data=json.dumps({'query': q, 'variables': {'l': user}}).encode(),
+                  headers={'Authorization': f'bearer {token}', 'Content-Type': 'application/json',
+                           'User-Agent': 'pacman-name-graph'})
+              d = json.load(urllib.request.urlopen(req, timeout=60))
+              weeks = d['data']['user']['contributionsCollection']['contributionCalendar']['weeks']
+              grid, dates = {}, {}
+              for c, w in enumerate(weeks):
+                  for day in w['contributionDays']:
+                      grid[(c, day['weekday'])] = (day['contributionCount'], LEVEL.get(day['contributionLevel'], 0))
+                      dates[(c, day['weekday'])] = day['date']
+              return len(weeks), grid, dates
+
+
+          def sample(cols=53, density=0.45, seed=3):
+              rnd = random.Random(seed); grid, dates = {}, {}
+              start = datetime.date.today() - datetime.timedelta(days=cols * 7)
+              for c in range(cols):
+                  for r in range(7):
+                      if c == cols - 1 and r > 3: continue
+                      n = rnd.choice([1, 1, 2, 3, 5, 8, 12]) if rnd.random() < density else 0
+                      lv = 0 if n == 0 else min(4, 1 + n // 4)
+                      grid[(c, r)] = (n, lv); dates[(c, r)] = str(start + datetime.timedelta(days=c * 7 + r))
+              return cols, grid, dates
+
+
+          # ------------------------------------------------------------------ maze
+          class Maze:
+              def __init__(self, name, cols, house_ch):
+                  self.cols = cols
+                  name = name.upper()
+                  items, x = [], 0
+                  for ch in name:
+                      if ch == ' ': x += 1; continue
+                      if ch not in GLYPHS: sys.exit(f'no glyph for {ch!r}')
+                      items.append((ch, x)); x += len(GLYPHS[ch][0]) + 1
+                  total = x - 1
+                  if total > cols - 2: sys.exit(f'name too wide ({total} > {cols - 2} columns)')
+                  x0 = (cols - total) // 2
+                  self.ink, self.void, self.house, self.color = {}, set(), set(), {}
+                  used_house, ci = False, 0
+                  for k, (ch, lx) in enumerate(items):
+                      is_house = (ch == house_ch.upper() and not used_house and any('h' in r for r in GLYPHS[ch]))
+                      used_house |= is_house
+                      if is_house: self.color[k] = BLUE
+                      else: self.color[k] = LETTER_COLORS[ci % len(LETTER_COLORS)]; ci += 1
+                      for j, row in enumerate(GLYPHS[ch]):
+                          for i, v in enumerate(row):
+                              cell = (x0 + lx + i, 1 + j)
+                              if v == '#': self.ink[cell] = k
+                              elif v == 'o': self.void.add(cell)
+                              elif v == 'h':
+                                  (self.house if is_house else self.void).add(cell)
+                  if not self.house: sys.exit(f'name needs a "{house_ch}" (it is the ghost house)')
+                  self.cells = [(c, r) for c in range(cols) for r in range(ROWS)]
+                  self.walk = [c for c in self.cells if c not in self.void and c not in self.house]
+                  self.walkset = set(self.walk)
+                  self.carved = set()
+                  # ghost-house door: open the top of the D counter
+                  top = min(y for _, y in self.house)
+                  self.door_xs = sorted(x for x, y in self.house if y == top)
+                  self.door_y = top
+                  self.exits = [(x, top - 1) for x in self.door_xs]
+                  for x in self.door_xs: self.carved.add(frozenset(((x, top), (x, top - 1))))
+                  ex = (self.door_xs[-1] + 1, top - 1)
+                  if ex in self.walkset: self.carved.add(frozenset(((self.door_xs[-1], top - 1), ex)))
+                  self.carve()
+                  self.adj_out = {c: self._adj(c, False) for c in self.walk}
+                  self.adj_all = {c: self._adj(c, True) for c in self.walk + sorted(self.house)}
+                  self.analyse()
+
+              def inside(self, c): return 0 <= c[0] < self.cols and 0 <= c[1] < ROWS
+              def closed(self, a, b): return self.ink.get(a) != self.ink.get(b) and frozenset((a, b)) not in self.carved
+              def four(self, c): return [(c[0] + dx, c[1] + dy) for dx, dy in DIRS]
+
+              def _adj(self, a, with_house):
+                  out = []
+                  for b in self.four(a):
+                      if not self.inside(b) or b in self.void or self.closed(a, b): continue
+                      if b in self.house and not with_house: continue
+                      out.append(b)
+                  return out
+
+              def carve(self):
+                  """Sealed letters get exactly one door, cut into a straight wall near the middle of the glyph,
+                  so every outline stays a clean closed neon shape."""
+                  def nbrs(a): return [b for b in self.four(a) if b in self.walkset and not self.closed(a, b)]
+                  def score(a, b):
+                      dx = b[0] - a[0]
+                      t = (0, 1) if dx else (1, 0)
+                      straight = 0
+                      for sg in (1, -1):
+                          a2, b2 = (a[0] + sg * t[0], a[1] + sg * t[1]), (b[0] + sg * t[0], b[1] + sg * t[1])
+                          if self.inside(a2) and self.inside(b2) and self.ink.get(a2) != self.ink.get(b2): straight += 1
+                      ink_cell = a if a in self.ink else b
+                      return (-straight, 0 if dx else 1, abs(ink_cell[1] - (ROWS - 1) / 2), a, b)
+                  while True:
+                      comp, ncomp = {}, 0
+                      for s0 in self.walk:
+                          if s0 in comp: continue
+                          comp[s0] = ncomp; q = [s0]
+                          while q:
+                              u = q.pop()
+                              for v in nbrs(u):
+                                  if v not in comp: comp[v] = ncomp; q.append(v)
+                          ncomp += 1
+                      if ncomp == 1: return
+                      best = None
+                      for a in self.walk:
+                          for b in self.four(a):
+                              if b in self.walkset and a < b and comp[a] != comp[b] and self.closed(a, b):
+                                  key = score(a, b)
+                                  if best is None or key < best: best = key
+                      if best is None: return
+                      self.carved.add(frozenset((best[3], best[4])))
+
+              def analyse(self):
+                  """2-core of the maze graph = the loops ghosts patrol. Everything else (tubes with a single door)
+                  is a 'pocket': Pac-Man may go in to eat, ghosts never follow him in."""
+                  deg = {c: len(self.adj_out[c]) for c in self.walk}
+                  alive, q = set(self.walk), [c for c in self.walk if len(self.adj_out[c]) <= 1]
+                  while q:
+                      c = q.pop()
+                      if c not in alive: continue
+                      alive.discard(c)
+                      for v in self.adj_out[c]:
+                          if v in alive:
+                              deg[v] -= 1
+                              if deg[v] <= 1: q.append(v)
+                  self.core = alive
+                  self.region, self.region_cells, self.region_mouth = {}, [], []
+                  for c in self.walk:
+                      if c in alive or c in self.region: continue
+                      rid = len(self.region_cells); cells, mouth, q = [], set(), [c]
+                      self.region[c] = rid
+                      while q:
+                          u = q.pop(); cells.append(u)
+                          for v in self.adj_out[u]:
+                              if v in alive: mouth.add(v)
+                              elif v not in self.region: self.region[v] = rid; q.append(v)
+                      self.region_cells.append(cells); self.region_mouth.append(sorted(mouth))
+
+              def wall_paths(self):
+                  """Directed unit edges around every letter (ink on the left) -> per-letter polylines."""
+                  per = collections.defaultdict(list)
+                  for (c, r), k in self.ink.items():
+                      for dx, dy in DIRS:
+                          n = (c + dx, r + dy)
+                          if self.ink.get(n) == k or frozenset(((c, r), n)) in self.carved: continue
+                          if (dx, dy) == (0, 1): e = ((c, r + 1), (c + 1, r + 1))
+                          elif (dx, dy) == (1, 0): e = ((c + 1, r + 1), (c + 1, r))
+                          elif (dx, dy) == (0, -1): e = ((c + 1, r), (c, r))
+                          else: e = ((c, r), (c, r + 1))
+                          per[k].append(e)
+                  res = {}
+                  for k, edges in per.items():
+                      out = collections.defaultdict(list); indeg = collections.Counter()
+                      for u, v in edges: out[u].append(v); indeg[v] += 1
+                      used = set(); polys = []
+                      def walk(start):
+                          pts, cur, pd = [start], start, None
+                          while True:
+                              cands = [v for v in out[cur] if (cur, v) not in used]
+                              if not cands: break
+                              if pd and len(cands) > 1:
+                                  left = (pd[1], -pd[0])
+                                  cands.sort(key=lambda v: 0 if (v[0]-cur[0], v[1]-cur[1]) == left else (1 if (v[0]-cur[0], v[1]-cur[1]) == pd else 2))
+                              v = cands[0]; used.add((cur, v)); indeg[v] -= 1
+                              pd = (v[0]-cur[0], v[1]-cur[1]); pts.append(v); cur = v
+                          return pts
+                      def unused_out(u): return sum(1 for v in out[u] if (u, v) not in used)
+                      while True:                                   # open chains (carved doors) start where nothing flows in
+                          starts = [u for u in out if unused_out(u) > indeg[u]]
+                          if not starts: break
+                          polys.append((walk(starts[0]), False))
+                      while True:                                   # remaining closed loops
+                          rest = [u for u in out if unused_out(u)]
+                          if not rest: break
+                          p = walk(rest[0]); polys.append((p, p[0] == p[-1]))
+                      res[k] = polys
+                  return res
+
+
+          def rounded(pts, closed, r=WALL_R):
+              if closed and pts[0] == pts[-1]: pts = pts[:-1]
+              n = len(pts)
+              keep = []
+              for i, p in enumerate(pts):                       # drop collinear points
+                  if not closed and i in (0, n - 1): keep.append(p); continue
+                  a, b = pts[i - 1], pts[(i + 1) % n]
+                  if (p[0]-a[0], p[1]-a[1]) != (b[0]-p[0], b[1]-p[1]): keep.append(p)
+              pts, n = keep, len(keep)
+              def cut(p, q):
+                  L = math.hypot(q[0]-p[0], q[1]-p[1]); d = min(r, L / 2); k = d / L
+                  return (p[0] + (q[0]-p[0]) * k, p[1] + (q[1]-p[1]) * k)
+              f = lambda p: f'{p[0]:.1f},{p[1]:.1f}'
+              if closed:
+                  ins = [cut(pts[i], pts[i - 1]) for i in range(n)]
+                  outs = [cut(pts[i], pts[(i + 1) % n]) for i in range(n)]
+                  d = 'M' + f(outs[0])
+                  for i in list(range(1, n)) + [0]: d += f' L{f(ins[i])} Q{f(pts[i])} {f(outs[i])}'
+                  return d + 'Z'
+              d = 'M' + f(pts[0])
+              for i in range(1, n - 1): d += f' L{f(cut(pts[i], pts[i-1]))} Q{f(pts[i])} {f(cut(pts[i], pts[i+1]))}'
+              return d + ' L' + f(pts[-1])
+
+
+          # ------------------------------------------------------------------ game simulation
+          def bfs_path(src, goals, blocked, adj):
+              prev = {src: None}; dq = collections.deque([src])
+              while dq:
+                  u = dq.popleft()
+                  if u != src and u in goals:
+                      p = []
+                      while u != src: p.append(u); u = prev[u]
+                      return p[::-1]
+                  for v in adj[u]:
+                      if v not in prev and v not in blocked: prev[v] = u; dq.append(v)
+              return None
+
+
+          def bfs_dist(src, adj):
+              d = {src: 0}; dq = collections.deque([src])
+              while dq:
+                  u = dq.popleft()
+                  for v in adj[u]:
+                      if v not in d: d[v] = d[u] + 1; dq.append(v)
+              return d
+
+
+          def simulate(m, pellets, power, start, seed=11, max_ticks=5000):
+              rng = random.Random(seed)
+              cols = m.cols
+              A, AA, house = m.adj_out, m.adj_all, m.house
+              D = {c: bfs_dist(c, A) for c in m.walk}
+              corners = [(cols - 1, 0), (0, 0), (cols - 1, ROWS - 1), (0, ROWS - 1)]
+              hc = sorted(house, key=lambda c: (c[1], c[0]))
+              hstart = [hc[(len(hc) - 4 + i) % len(hc)] if len(hc) >= 4 else hc[i % len(hc)] for i in range(4)]
+              exits = set(m.exits)
+
+              left, seen = set(pellets), {}
+              pm, pm_prev = start, None
+              pm_path = [pm]
+              gh = [dict(i=i, pos=hstart[i], prev=None, state='wait', rel=RELEASE[i], path=[hstart[i]],
+                         log=[(0, 'n')], col='n', t0=None) for i in range(4)]
+              state = dict(fr_end=-1, combo=0, last_eat=0)
+              pops = []
+
+              def eat(cell, t):
+                  if cell in left:
+                      left.discard(cell); seen[cell] = t; state['last_eat'] = t
+                      if cell in power:
+                          state['fr_end'] = t + FRIGHT; state['combo'] = 0
+                          for g in gh:
+                              if g['state'] == 'normal': g['state'] = 'fright'; g['prev'] = None
+
+              def snap(x, y):
+                  x = max(0, min(cols - 1, x)); y = max(0, min(ROWS - 1, y))
+                  if (x, y) in m.walkset: return (x, y)
+                  return min(m.walk, key=lambda c: (c[0]-x)**2 + (c[1]-y)**2)
+
+              t = 0
+              eat(pm, 0)
+              while left and t < max_ticks:
+                  fr_on = t < state['fr_end']
+                  for g in gh:
+                      if g['state'] == 'fright' and not fr_on: g['state'] = 'normal'
+                      if g['state'] == 'wait' and t >= g['rel']:
+                          g['state'] = 'leave'; g['t0'] = t
+                  if t - state['last_eat'] > 160:                       # watchdog: ghosts go home for a breather
+                      for g in gh:
+                          if g['state'] in ('normal', 'fright'): g['state'] = 'eyes'
+                      state['last_eat'] = t
+                  gm = 'scatter' if t % (SCATTER + CHASE) < SCATTER else 'chase'
+                  live = [g for g in gh if g['state'] in ('normal', 'leave') and g['pos'] not in house]
+                  occupied = {g['pos'] for g in live}
+                  danger = set()
+                  for g in live:
+                      dg = D[g['pos']]
+                      for c, d in dg.items():
+                          if d <= 2: danger.add(c)
+                      for rid, mouths in enumerate(m.region_mouth):          # never walk into a pocket with a ghost at its door
+                          if any(dg.get(mo, 99) <= 2 for mo in mouths): danger.update(m.region_cells[rid])
+                  my_reg = m.region.get(pm)
+                  if my_reg is not None: danger.difference_update(m.region_cells[my_reg])
+                  danger.discard(pm)
+                  frights = {g['pos'] for g in gh if g['state'] == 'fright'}
+                  plan = None
+                  rem = state['fr_end'] - t
+                  if frights and rem > 4:
+                      hunt = {c for c in frights if D[pm].get(c, 99) <= rem - 2}
+                      if hunt:
+                          plan = bfs_path(pm, hunt, danger, A)
+                          if plan and len(plan) > 16: plan = None
+                  if not plan: plan = bfs_path(pm, left, danger, A)
+                  if plan and plan[0] in occupied: plan = None
+                  if plan: nxt = plan[0]
+                  else:
+                      legal = [v for v in A[pm] if v not in occupied] or list(A[pm])
+                      dpos = [g['pos'] for g in live if g['state'] == 'normal']
+                      nxt = max(legal, key=lambda v: (min((D[p][v] for p in dpos), default=99), v != pm_prev, v in left))
+                  # ------------- ghosts
+                  moves = {}
+                  for g in gh:
+                      if g['state'] == 'wait': continue
+                      pos, st = g['pos'], g['state']
+                      forbid = set() if st in ('fright', 'eyes') else ({nxt} | ({pm} if pos == nxt else set()))
+                      if st in ('normal', 'leave'):
+                          for r_ in {m.region.get(pm), m.region.get(nxt)} - {None}:      # keep the door shut behind Pac-Man
+                              forbid.update(m.region_mouth[r_])
+                              if pos in m.region_mouth[r_]: forbid.add(pm)
+                      if st == 'eyes':
+                          p = bfs_path(pos, house, set(), AA)
+                          opts = [p[0]] if p else list(AA[pos])
+                          cho = opts[0]
+                      elif st == 'leave':
+                          p = bfs_path(pos, m.core, set(), AA)
+                          opts = [v for v in AA[pos] if v not in forbid]
+                          cho = p[0] if p and p[0] not in forbid else (opts[0] if opts else pos)
+                      elif st == 'fright':
+                          opts = list(A[pos]); good = [v for v in opts if v != g['prev']] or opts
+                          cho = max(good, key=lambda v: D[v].get(nxt, 0)) if rng.random() < .35 else rng.choice(good)
+                      else:
+                          opts = [v for v in A[pos] if v in m.core] or list(A[pos])
+                          good = [v for v in opts if v not in forbid and v != g['prev']] or [v for v in opts if v not in forbid] or opts
+                          k = g['i']
+                          corner = corners[k]
+                          if gm == 'scatter': tgt = corner
+                          elif k == 0: tgt = nxt
+                          elif k == 1: tgt = (plan[3] if plan and len(plan) > 3 else (plan[-1] if plan else nxt))
+                          elif k == 2:
+                              piv = plan[1] if plan and len(plan) > 1 else nxt
+                              b = gh[0]['pos']; tgt = snap(2 * piv[0] - b[0], 2 * piv[1] - b[1])
+                          else: tgt = nxt if D[pos].get(nxt, 99) > 8 else corner
+                          tgt = tgt if tgt in m.walkset else snap(*tgt)
+                          cho = min(good, key=lambda v: (D[v].get(tgt, 999), (v[0]-tgt[0])**2 + (v[1]-tgt[1])**2, v))
+                      moves[g['i']] = cho
+                  # ------------- apply
+                  old_pm = pm
+                  pm_prev, pm = pm, nxt
+                  pm_path.append(pm)
+                  eat(pm, t + 1)
+                  fr_on = t + 1 < state['fr_end']
+                  for g in gh:
+                      if g['i'] not in moves: continue
+                      new = moves[g['i']]; pos = g['pos']
+                      if g['state'] == 'fright' and (new == pm or (new == old_pm and pos == pm)):
+                          state['combo'] += 1
+                          pops.append((t + 1, pm, str(100 * 2 ** state['combo']), '#00e5ff'))
+                          g['state'] = 'eyes'
+                      g['prev'], g['pos'] = pos, new
+                      g['path'].append(new)
+                      if g['state'] == 'eyes' and new in house: g['state'] = 'leave'
+                      elif g['state'] == 'leave' and new in m.core: g['state'] = 'fright' if fr_on else 'normal'
+                  for g in gh:
+                      if g['state'] == 'fright':
+                          r = state['fr_end'] - (t + 1)
+                          col = 'w' if r <= FLASH and (r // 2) % 2 == 0 else 'f'
+                      else: col = 'e' if g['state'] == 'eyes' else 'n'
+                      if col != g['col']: g['log'].append((t + 1, col)); g['col'] = col
+                  t += 1
+              tE = t
+              # ------------- finale: ghosts stream home, Pac-Man returns to start -> clean loop
+              back = bfs_path(pm, {start}, set(), A) if pm != start else []
+              dist = {}
+              for g in gh:
+                  if g['state'] != 'wait': dist[g['i']] = bfs_dist(g['pos'], AA)
+              M = len(back)
+              for i, d in dist.items(): M = max(M, min(d[c] for c in house if c in d))
+              def ok(M):
+                  if (M - len(back)) % 2: return False
+                  return all(any(c in d and d[c] <= M and (M - d[c]) % 2 == 0 for c in house) for d in dist.values())
+              while not ok(M): M += 1
+              pm_path += back
+              nb = A[start][0]
+              while len(pm_path) - 1 < tE + M: pm_path += [nb, start]
+              N = tE + M
+              for g in gh:
+                  if g['state'] == 'wait': g['path'] = [g['pos']]; continue
+                  d = dist[g['i']]
+                  c = min((c for c in house if c in d and d[c] <= M and (M - d[c]) % 2 == 0), key=lambda c: (d[c], c))
+                  route = bfs_path(g['pos'], {c}, set(), AA) if g['pos'] != c else []
+                  g['path'] += route
+                  hn = next(v for v in AA[c] if v in house)
+                  while len(g['path']) - 1 < N - g['t0']: g['path'] += [hn, c]
+                  if g['col'] != 'e': g['log'].append((tE, 'e'))
+              # ------------- bonus fruit: appears a little before Pac-Man walks over an empty cell
+              fruits = []
+              for frac in (0.28, 0.66):
+                  for tt in range(int(N * frac), N - 40):
+                      c = pm_path[tt]
+                      if (c not in pellets or seen.get(c, 1e9) < tt - 3) and not any(abs(tt - f[1]) < 60 for f in fruits):
+                          fruits.append((c, tt)); break
+              return dict(N=N, tE=tE, pm=pm_path, ghosts=gh, seen=seen, pops=pops, fruits=fruits,
+                          complete=not left)
+
+
+          # ------------------------------------------------------------------ drawing
+          def blend(a, b, k):
+              pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]; pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+              return '#%02x%02x%02x' % tuple(round(x * (1 - k) + y * k) for x, y in zip(pa, pb))
+
+
+          def motion(cells, cx, cy, hold=0, N=1, extra=''):
+              pts = [(cx(c), cy(r)) for c, r in cells]
+              simp = [pts[0]]
+              for i in range(1, len(pts) - 1):
+                  a, b, c3 = pts[i - 1], pts[i], pts[i + 1]
+                  if (round(b[0]-a[0], 3), round(b[1]-a[1], 3)) != (round(c3[0]-b[0], 3), round(c3[1]-b[1], 3)): simp.append(b)
+              if len(pts) > 1: simp.append(pts[-1])
+              else: simp.append((pts[0][0] + .01, pts[0][1]))
+              d = 'M' + ' L'.join(f'{a:.1f},{b:.1f}' for a, b in simp)
+              kp = f' calcMode="linear" keyPoints="0;0;1" keyTimes="0;{hold / N:.4f};1"' if hold else ''
+              return d, kp
+
+
+          def build(name, cols, grid, dates, out, house_ch='D'):
+              m = Maze(name, cols, house_ch)
+              pellets = {k for k, (n, lv) in grid.items() if n > 0 and k in m.walkset}
+              start = (cols // 2, ROWS - 1)
+              power = set()
+              for corner in [(0, 0), (cols - 1, 0), (0, ROWS - 1), (cols - 1, ROWS - 1)]:
+                  cand = [c for c in pellets if c not in power and c != start]
+                  if len(pellets) > 12 and cand: power.add(min(cand, key=lambda c: (abs(c[0]-corner[0]) + abs(c[1]-corner[1]), c)))
+              # an empty year still gets a lively patrol: invisible waypoints give Pac-Man and the ghosts something to do
+              targets = pellets or {(c, r) for c in range(2, cols - 2, 9) for r in (0, ROWS - 1) if (c, r) in m.walkset}
+              sim = simulate(m, targets, power, start)
+              N = sim['N']; T = max(40.0, min(80.0, N * 0.11)); tick = T / N
+              X = lambda x: ML + x * P - GAP / 2
+              Y = lambda y: MT + y * P - GAP / 2
+              cx = lambda c: ML + c * P + C / 2
+              cy = lambda r: MT + r * P + C / 2
+              W = cols * P - GAP + 2 * ML
+              frame_b = Y(ROWS)
+              Ht = int(frame_b + 38)
+              kt = lambda t: f'{min(max(t / N, 0.002), 0.999):.4f}'
+
+              # ---- cells
+              cells = ''
+              for c, r in m.cells:
+                  if (c, r) in m.void or (c, r) in m.house: continue
+                  fill = EMPTY
+                  if (c, r) in m.ink: fill = blend(EMPTY, m.color[m.ink[(c, r)]], .16)
+                  cells += f'<rect x="{ML+c*P}" y="{MT+r*P}" width="{C}" height="{C}" rx="2.5" fill="{fill}"/>'
+              # ---- contribution blocks
+              def eat(cell):
+                  t = sim['seen'].get(cell)
+                  if t is None: return ''
+                  return (f'<animate attributeName="opacity" dur="{T:.2f}s" repeatCount="indefinite" calcMode="discrete" '
+                          f'values="1;0" keyTimes="0;{kt(t)}"/>')
+              pel = ''
+              for k in sorted(pellets):
+                  c, r = k; n, lv = grid[k]
+                  if k in power:
+                      pel += (f'<g transform="translate({cx(c):.1f},{cy(r):.1f})">{eat(k)}'
+                              f'<rect x="-9.5" y="-9.5" width="19" height="19" rx="4" fill="#39d353" opacity=".22"/>'
+                              f'<g><animateTransform attributeName="transform" type="scale" values="1;1.28;1" dur="0.7s" repeatCount="indefinite"/>'
+                              f'<rect x="-6.5" y="-6.5" width="13" height="13" rx="2.5" fill="#9bffb4" stroke="#fff" stroke-width="1.3">'
+                              f'<title>{n} contributions on {dates.get(k, "")} (power block)</title></rect></g></g>')
+                  else:
+                      pel += (f'<rect x="{ML+c*P}" y="{MT+r*P}" width="{C}" height="{C}" rx="2.5" fill="{LEVELS[max(lv, 1)]}">'
+                              f'<title>{n} contributions on {dates.get(k, "")}</title>{eat(k)}</rect>')
+              # ---- neon walls
+              walls, glow = '', ''
+              ptsXY = lambda poly: [(X(x), Y(y)) for x, y in poly]
+              letter_paths = {}
+              for k, polys in m.wall_paths().items():
+                  ds = []
+                  for poly, closed in polys:
+                      ds.append(rounded(ptsXY(poly), closed))
+                  letter_paths[k] = ' '.join(ds)
+              fx0, fy0, fx1, fy1, fr = X(0), Y(0), X(cols), Y(ROWS), 9
+              frame = (f'M{fx0+fr:.1f},{fy0:.1f} H{fx1-fr:.1f} Q{fx1:.1f},{fy0:.1f} {fx1:.1f},{fy0+fr:.1f} V{fy1-fr:.1f} '
+                       f'Q{fx1:.1f},{fy1:.1f} {fx1-fr:.1f},{fy1:.1f} H{fx0+fr:.1f} Q{fx0:.1f},{fy1:.1f} {fx0:.1f},{fy1-fr:.1f} '
+                       f'V{fy0+fr:.1f} Q{fx0:.1f},{fy0:.1f} {fx0+fr:.1f},{fy0:.1f}Z')
+              def neon(d, col):
+                  return (f'<path d="{d}" fill="none" stroke="{col}" stroke-width="10" opacity=".16" stroke-linejoin="round" stroke-linecap="round"/>'
+                          f'<path d="{d}" fill="none" stroke="{col}" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>'
+                          f'<path d="{d}" fill="none" stroke="{BG}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>')
+              walls += neon(frame, BLUE)
+              for k, d in letter_paths.items(): walls += neon(d, m.color[k])
+              # ghost-house door
+              dx0 = X(m.door_xs[0]) + 4; dx1 = X(m.door_xs[-1] + 1) - 4; dy = Y(m.door_y)
+              door = (f'<path d="M{dx0:.1f},{dy:.1f} H{dx1:.1f}" stroke="#ff9ad5" stroke-width="7" opacity=".2" stroke-linecap="round"/>'
+                      f'<path d="M{dx0:.1f},{dy:.1f} H{dx1:.1f}" stroke="#ff9ad5" stroke-width="3" stroke-linecap="round"/>')
+              # ---- month labels
+              mt, last, last_c = '', None, -9
+              for c in range(cols):
+                  d = dates.get((c, 0)) or dates.get((c, 1))
+                  if not d: continue
+                  mo = datetime.date.fromisoformat(d).strftime('%b')
+                  if mo != last and c <= cols - 3 and c - last_c >= 3:
+                      last_c = c
+                      mt += f'<text x="{ML+c*P}" y="17" font-size="9" fill="#7d8590" font-family="Segoe UI,Helvetica,Arial,sans-serif">{mo}</text>'
+                  last = mo
+              # ---- bonus fruit + score pops
+              extra = ''
+              pop = lambda t0, t1, x, y, txt, col: (
+                  f'<text x="{x:.1f}" y="{y+3:.1f}" text-anchor="middle" font-size="9" font-weight="700" fill="{col}" opacity="0" '
+                  f'font-family="Courier New,monospace"><animate attributeName="opacity" dur="{T:.2f}s" repeatCount="indefinite" calcMode="discrete" '
+                  f'values="0;1;0;0" keyTimes="0;{kt(t0)};{kt(t1)};1"/>{txt}</text>')
+              for (cell, te) in sim['fruits']:
+                  extra += (f'<g transform="translate({cx(cell[0]):.1f},{cy(cell[1]):.1f})" opacity="0"><animate attributeName="opacity" dur="{T:.2f}s" '
+                            f'repeatCount="indefinite" calcMode="discrete" values="0;1;0;0" keyTimes="0;{kt(te-26)};{kt(te)};1"/>'
+                            f'<use href="#cherry"/></g>')
+                  extra += pop(te, te + 12, cx(cell[0]), cy(cell[1]), '100', '#ff9ad5')
+              for (te, cell, txt, col) in sim['pops']:
+                  extra += pop(te, te + 12, cx(cell[0]), cy(cell[1]), txt, col)
+              # ---- Pac-Man
+              pd, _ = motion(sim['pm'], cx, cy)
+              pacman = (f'<g><animateMotion dur="{T:.2f}s" repeatCount="indefinite" rotate="auto" path="{pd}"/>'
+                        f'<path fill="#ffe600"><animate attributeName="d" dur="0.3s" repeatCount="indefinite" '
+                        f'values="M0,0 L6.6,-4.6 A8,8 0 1 0 6.6,4.6 Z;M0,0 L8,-0.3 A8,8 0 1 0 8,0.3 Z;M0,0 L6.6,-4.6 A8,8 0 1 0 6.6,4.6 Z"/></path></g>')
+              # ---- ghosts
+              def ghost(g):
+                  col = GHOSTS[g['i']][1]
+                  fills = {'n': col, 'f': '#2323d6', 'w': '#f4f4ff', 'e': col}
+                  log = []
+                  for t, c in g['log']:
+                      if log and log[-1][0] == t: log[-1] = (t, c)
+                      else: log.append((t, c))
+                  kts = ';'.join(['0'] + [kt(t) for t, _ in log[1:]])
+                  v_f = ';'.join(fills[c] for _, c in log); v_o = ';'.join('0' if c == 'e' else '1' for _, c in log)
+                  anim = ''
+                  if len(log) > 1:
+                      anim = (f'<animate attributeName="fill" dur="{T:.2f}s" repeatCount="indefinite" calcMode="discrete" keyTimes="{kts}" values="{v_f}"/>'
+                              f'<animate attributeName="opacity" dur="{T:.2f}s" repeatCount="indefinite" calcMode="discrete" keyTimes="{kts}" values="{v_o}"/>')
+                  hold = g['t0'] if g['t0'] else 0
+                  d, kp = motion(g['path'], cx, cy, hold=hold, N=N) if len(g['path']) > 1 else (f'M{cx(g["path"][0][0]):.1f},{cy(g["path"][0][1]):.1f} L{cx(g["path"][0][0])+.01:.1f},{cy(g["path"][0][1]):.1f}', '')
+                  return (f'<g><animateMotion dur="{T:.2f}s" repeatCount="indefinite" path="{d}"{kp}/>'
+                          f'<g><animateTransform attributeName="transform" type="translate" values="0,0;0,-1.2;0,0" dur="0.5s" repeatCount="indefinite"/>'
+                          f'<path d="M-7,7.5 L-7,-1 A7,7 0 0 1 7,-1 L7,7.5 L4.7,5.3 L2.3,7.5 L0,5.3 L-2.3,7.5 L-4.7,5.3 Z" fill="{col}">{anim}</path>'
+                          '<circle cx="-2.6" cy="-1.6" r="2.4" fill="#fff"/><circle cx="2.6" cy="-1.6" r="2.4" fill="#fff"/>'
+                          '<circle cx="-1.8" cy="-1.2" r="1.2" fill="#1a3cff"/><circle cx="3.4" cy="-1.2" r="1.2" fill="#1a3cff"/></g></g>')
+              ghosts = ''.join(ghost(g) for g in sim['ghosts'])
+              # ---- HUD
+              total = sum(n for n, _ in grid.values())
+              hud_y = frame_b + 22
+              lives = ''.join(f'<path transform="translate({ML+8+i*17},{hud_y})" fill="#ffe600" d="M0,0 L4.4,-3 A5.5,5.5 0 1 0 4.4,3 Z"/>' for i in range(3))
+              hud = (lives + f'<text x="{W/2:.0f}" y="{hud_y+3}" text-anchor="middle" font-size="10" fill="#7d8590" '
+                     f'font-family="Segoe UI,Helvetica,Arial,sans-serif">{total:,} contributions in the last year</text>'
+                     f'<use href="#cherry" transform="translate({W-ML-10},{hud_y-1}) scale(.8)"/>')
+              cherry = ('<g id="cherry"><path d="M-3.4,1 L-1.2,-5.2 L3.2,-6.8 M3.8,2.4 L3.4,-3.6 L3.2,-6.8" fill="none" stroke="#2ecc71" stroke-width="1.5"/>'
+                        '<rect x="1.8" y="-9" width="5" height="2.3" fill="#2ecc71"/>'
+                        '<rect x="-7" y="0.5" width="6.4" height="6.4" rx="1.4" fill="#ff2d3d"/><rect x="0.6" y="2.2" width="6.4" height="6.4" rx="1.4" fill="#ff2d3d"/>'
+                        '<rect x="-5.8" y="1.6" width="1.7" height="1.7" fill="#fff" opacity=".85"/><rect x="1.8" y="3.3" width="1.7" height="1.7" fill="#fff" opacity=".85"/></g>')
+              svg = (f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 {W} {Ht}" width="{W}" height="{Ht}" role="img" aria-label="{name} Pac-Man contribution graph">'
+                     f'<title>{name} - Pac-Man contribution graph</title><defs>{cherry}</defs>'
+                     f'<rect width="{W}" height="{Ht}" fill="{BG}"/>{mt}{cells}{pel}{walls}{door}{hud}{extra}{pacman}{ghosts}</svg>')
+              os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+              open(out, 'w').write(svg)
+              print(f'{out}: {len(pellets)} contribution blocks, {len(power)} power blocks, loop {T:.0f}s ({N} ticks), '
+                    f'{"all eaten" if sim["complete"] else "INCOMPLETE"}, {len(svg)//1024} KB')
+              return m, sim
+
+
+          if __name__ == '__main__':
+              ap = argparse.ArgumentParser()
+              ap.add_argument('--user', default='maahii-in'); ap.add_argument('--name', default='MAHI BUDATI')
+              ap.add_argument('--out', default='assets/pacman-name-graph.svg'); ap.add_argument('--sample', action='store_true')
+              ap.add_argument('--house', default='D', help='letter that becomes the ghost house')
+              a = ap.parse_args()
+              cols, grid, dates = sample() if a.sample else fetch(a.user, os.environ['GITHUB_TOKEN'])
+              build(a.name, cols, grid, dates, a.out, a.house)
+          PYEOF
+          python3 generate_pacman_name.py --user "${{ github.repository_owner }}" --name "MAHI BUDATI" --out dist/pacman-contribution-graph.svg
+          cp dist/pacman-contribution-graph.svg dist/pacman-contribution-graph-dark.svg
+
+      - name: push pacman-contribution-graph.svg to the output branch
+        uses: crazy-max/ghaction-github-pages@v3.1.0
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_branch: output
-          publish_dir: ./dist
-          force_orphan: true
-          user_name: github-actions[bot]
-          user_email: 41898282+github-actions[bot]@users.noreply.github.com
-          commit_message: "Update Pac-Man contribution maze"
+          target_branch: output
+          build_dir: dist
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
