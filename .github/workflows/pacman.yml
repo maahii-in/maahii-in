@@ -1,12 +1,10 @@
 
-name: Deploy MAHII BUDATI Pac-Man Contribution Maze
+name: Deploy BUDATI Pac-Man Contribution Maze
 
 on:
-  # Refresh GitHub contribution data every five minutes.
   schedule:
     - cron: "3,8,13,18,23,28,33,38,43,48,53,58 * * * *"
 
-  # Automatically deploy when project files change.
   push:
     branches:
       - main
@@ -17,55 +15,46 @@ on:
       - "DEPLOYMENT.md"
       - "README.md"
 
-  # Allow manual deployment from GitHub Actions.
   workflow_dispatch:
 
-# Allow publishing the generated SVG to the output branch.
 permissions:
   contents: write
 
-# Prevent overlapping deployments.
 concurrency:
   group: pacman-contribution-maze
   cancel-in-progress: true
 
 jobs:
   generate-and-deploy:
-    name: Generate and publish Pac-Man SVG
+    name: Generate and publish BUDATI SVG
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      # Step 1: Checkout repository.
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      # Step 2: Configure Python.
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.13"
 
-      # Step 3: Validate the generator.
       - name: Test Pac-Man generator
         run: python -m unittest discover -s tests -v
 
-      # Step 4: Fetch real GitHub contribution data
-      # and generate the animated SVG.
-      - name: Generate MAHII BUDATI Pac-Man maze
+      - name: Generate BUDATI Pac-Man maze
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python scripts/generate_pacman.py \
             --user "${{ github.repository_owner }}" \
-            --name "MAHII BUDATI" \
+            --name "BUDATI" \
             --out "dist/pacman-contribution-graph.svg"
 
           cp dist/pacman-contribution-graph.svg \
              dist/pacman-contribution-graph-dark.svg
 
-      # Step 5: Publish both SVG files to output branch.
-      - name: Deploy animated SVG to output branch
+      - name: Deploy animated SVG
         uses: peaceiris/actions-gh-pages@v4.1.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -74,4 +63,4 @@ jobs:
           force_orphan: true
           user_name: github-actions[bot]
           user_email: 41898282+github-actions[bot]@users.noreply.github.com
-          commit_message: "Deploy latest Pac-Man contribution maze"
+          commit_message: "Deploy latest BUDATI Pac-Man maze"
