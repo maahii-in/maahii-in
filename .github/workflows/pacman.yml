@@ -1,4 +1,3 @@
----
 name: Generate pacman animation
 
 on:
@@ -9,17 +8,28 @@ on:
     branches:
       - main
 
+# never let two runs force-push the output branch at the same time
+concurrency:
+  group: pacman-animation
+  cancel-in-progress: true
+
 jobs:
   generate:
     permissions:
       contents: write
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
+      - name: set up python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: generate MAHI BUDATI pacman graph from real contributions
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_USER: ${{ github.repository_owner }}
         run: |
           mkdir -p dist
           cat > generate_pacman_name.py <<'PYEOF'
@@ -29,7 +39,7 @@ jobs:
           contribution day is a square block that Pac-Man eats. Four ghosts (Blinky, Pinky,
           Inky, Clyde) leave the D, chase with their own personalities, turn blue on power
           blocks and can be eaten; bonus fruit shows up now and then. Output: one animated SVG."""
-          import argparse, collections, datetime, json, math, os, random, sys, urllib.request
+          import argparse, collections, datetime, json, os, random, sys, urllib.error, urllib.request
 
           ROWS = 7
           P, C = 18, 13                      # cell pitch / cell size (px)
@@ -89,7 +99,14 @@ jobs:
                   data=json.dumps({'query': q, 'variables': {'l': user}}).encode(),
                   headers={'Authorization': f'bearer {token}', 'Content-Type': 'application/json',
                            'User-Agent': 'pacman-name-graph'})
-              d = json.load(urllib.request.urlopen(req, timeout=60))
+              try:
+                  d = json.load(urllib.request.urlopen(req, timeout=60))
+              except urllib.error.HTTPError as e:
+                  sys.exit(f'GitHub API returned HTTP {e.code}: {e.read().decode(errors="replace")[:300]}')
+              except urllib.error.URLError as e:
+                  sys.exit(f'could not reach the GitHub API: {e.reason}')
+              if d.get('errors') or not (d.get('data') or {}).get('user'):
+                  sys.exit(f'GitHub GraphQL error for user {user!r}: {json.dumps(d.get("errors") or d)[:300]}')
               weeks = d['data']['user']['contributionsCollection']['contributionCalendar']['weeks']
               grid, dates = {}, {}
               for c, w in enumerate(weeks):
@@ -435,7 +452,10 @@ jobs:
               def ok(M):
                   if (M - len(back)) % 2: return False
                   return all(any(c in d and d[c] <= M and (M - d[c]) % 2 == 0 for c in house) for d in dist.values())
-              while not ok(M): M += 1
+              limit = M + 400                                            # guard: never spin forever
+              while not ok(M):
+                  M += 1
+                  if M > limit: sys.exit('could not close the animation loop')
               pm_path += back
               nb = A[start][0]
               while len(pm_path) - 1 < tE + M: pm_path += [nb, start]
@@ -530,7 +550,7 @@ jobs:
                   col = m.color[k]
                   walls += (f'<path d="{d}" fill="none" stroke="{col}" stroke-width="7" opacity=".14" stroke-linecap="square"/>'
                             f'<path d="{d}" fill="none" stroke="{col}" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"/>')
-              def rrect(pad, r): 
+              def rrect(pad, r):
                   x0, y0, x1, y1 = X(0) - pad, Y(0) - pad, X(cols) + pad, Y(ROWS) + pad
                   return (f'M{x0+r:.1f},{y0:.1f} H{x1-r:.1f} Q{x1:.1f},{y0:.1f} {x1:.1f},{y0+r:.1f} V{y1-r:.1f} Q{x1:.1f},{y1:.1f} {x1-r:.1f},{y1:.1f} '
                           f'H{x0+r:.1f} Q{x0:.1f},{y1:.1f} {x0:.1f},{y1-r:.1f} V{y0+r:.1f} Q{x0:.1f},{y0:.1f} {x0+r:.1f},{y0:.1f}Z')
@@ -615,7 +635,7 @@ jobs:
                      f'<title>{name} - Pac-Man contribution graph</title><defs>{cherry}</defs>'
                      f'<rect width="{W}" height="{Ht}" fill="{BG}"/>{mt}{cells}{pel}{walls}{door}{hud}{extra}{pacman}{ghosts}</svg>')
               os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
-              open(out, 'w').write(svg)
+              with open(out, 'w', encoding='utf-8') as fh: fh.write(svg)
               print(f'{out}: {len(pellets)} contribution blocks, {len(power)} power blocks, loop {T:.0f}s ({N} ticks), '
                     f'{"all eaten" if sim["complete"] else "INCOMPLETE"}, {len(svg)//1024} KB')
               return m, sim
@@ -627,14 +647,19 @@ jobs:
               ap.add_argument('--out', default='assets/pacman-name-graph.svg'); ap.add_argument('--sample', action='store_true')
               ap.add_argument('--house', default='D', help='letter that becomes the ghost house')
               a = ap.parse_args()
-              cols, grid, dates = sample() if a.sample else fetch(a.user, os.environ['GITHUB_TOKEN'])
+              if a.sample:
+                  cols, grid, dates = sample()
+              else:
+                  token = os.environ.get('GITHUB_TOKEN')
+                  if not token: sys.exit('GITHUB_TOKEN is not set')
+                  cols, grid, dates = fetch(a.user, token)
               build(a.name, cols, grid, dates, a.out, a.house)
           PYEOF
-          python3 generate_pacman_name.py --user "${{ github.repository_owner }}" --name "MAHI BUDATI" --out dist/pacman-contribution-graph.svg
+          python3 generate_pacman_name.py --user "$GH_USER" --name "MAHI BUDATI" --out dist/pacman-contribution-graph.svg
           cp dist/pacman-contribution-graph.svg dist/pacman-contribution-graph-dark.svg
 
       - name: push pacman-contribution-graph.svg to the output branch
-        uses: crazy-max/ghaction-github-pages@v3.1.0
+        uses: crazy-max/ghaction-github-pages@v4
         with:
           target_branch: output
           build_dir: dist
